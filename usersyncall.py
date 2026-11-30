@@ -17,6 +17,8 @@ allusers = []
 def thread_add(user,syncip, tosync='pullavail'):
  global myusers
  global allusers, leader ,leaderip, myhost, myhostip,pport
+ if user == '_1' or not user or not isinstance(user, (list, tuple)) or len(user) < 2:
+  return
  username=user[0].replace('usersinfo/','')
  if 'NoUser' == username:
   return
@@ -137,9 +139,12 @@ def oneusersync(oper,usertosync,tosync='pullavail'):
  
  if oper == 'Add':
     if 'pullsync' in tosync:
-        user=getnoport(leaderip,pport,'usersinfo', usertosync)[0]
+        res=getnoport(leaderip,pport,'usersinfo', usertosync)
     else:
-        user=get(leaderip,'usersinfo', usertosync)[0]
+        res=get(leaderip,'usersinfo', usertosync)
+    if not res or res[0] == '_1':
+        return
+    user=res[0]
     thread_add(user,syncip,tosync)
  else:
     user = usertosync

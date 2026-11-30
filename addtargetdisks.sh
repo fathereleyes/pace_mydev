@@ -32,9 +32,9 @@ declare -a iscsitargets=(`docker exec etcdclient /pace/iscsiclients.py $etcdip |
 currentdisks=$(echo "$initialt" | awk '/iscsi/{flag=1} flag; /loopback/{flag=0}')
 #currentdisks=`targetcli ls /iscsi`
 lsblk=$(lsblk -nS -o name,serial,vendor)
-disks=(`echo "$lsblk" | grep -vw $bootdisk | grep -v sr0 |  grep -v LIO | awk '{print $1}'`)
+disks=(`echo "$lsblk" | grep -vw $bootdisk | grep -v sr0 |  grep -v LIO | grep -v zd | awk '{print $1}'`)
 nodes=(`docker exec etcdclient /TopStor/etcdgetlocal.py Active --prefix | awk -F'Partners/' '{print $2}' | awk -F"'" '{print $1}'`)
-diskids=`echo "$lsblk" | grep -vw $bootdisk | grep -v sr0 | grep -v LIO | awk '{print $1" "$2}'`
+diskids=`echo "$lsblk" | grep -vw $bootdisk | grep -v sr0 | grep -v LIO | grep -v zd | awk '{print $1" "$2}'`
 mappedhosts=`echo "$currentdisks" | grep Mapped`;
 blocks=$(echo "$initialt" | awk '/^  \| o- block /{flag=1} flag; /^  \| o- fileio /{flag=0}')
 targets=`echo "$blocks" | grep -v deactivated |  grep dev | awk -F'[' '{print $2}' | awk '{print $1}'`
@@ -45,7 +45,7 @@ for ddisk in  "${disks[@]}"; do
 	if [ $? -ne 0 ];
 	then
 		echo the disk $ddisk not a part in the targets
-		ordinary=`lsscsi -i | grep -w $ddisk | grep -v LIO | awk '{print $NF}'`
+		ordinary=`lsscsi -i | grep -w $ddisk | grep -v LIO | grep -v zd | awk '{print $NF}'`
 		#scsidisk=`ls -l /dev/disk/by-id/ | grep -w $ddisk | grep -v part | grep scsi | grep -v LIO | grep -v SLS | awk '{print $9}'`
 		scsidisk=`ls -l /dev/disk/by-id/ | grep -w $ddisk | grep -v part | grep scsi-$ordinary | awk '{print $9}'`
   		targetcli backstores/block create ${ddisk}-${myhost} /dev/disk/by-id/$scsidisk
