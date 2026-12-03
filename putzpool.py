@@ -293,7 +293,7 @@ def putzpool():
     ldisks.append(ddict)
 
  try:
-    cache_config_raw = get(myip, 'cachespares')
+    cache_config_raw = get(leaderip, 'cachespares')
     print(f"DEBUG: Cache raw value: {cache_config_raw}")
     if cache_config_raw and isinstance(cache_config_raw, list) and len(cache_config_raw) > 0:
         raw_json_string = cache_config_raw[0]

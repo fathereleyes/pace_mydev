@@ -132,7 +132,7 @@ def getall(leadip, alldsks='0'):
     raiddisks = []
     raidsdict[raidname] = dict()
     raidsdict[raidname] = theraid.copy()
-    if raidname != 'free':
+    if raidname != 'free' and len(raidsdict[raidname].get('disklist', [])) > 0:
      raidsdict[raidname] = getraidrank(raidsdict[raidname],raidsdict[raidname]['disklist'][0],raidsdict[raidname]['disklist'][0])
     theraid.pop('disklist',None)
     raidsdict[raidname]['disks'] = raiddisks
@@ -149,7 +149,9 @@ def getall(leadip, alldsks='0'):
       disksdict[disk['name']] = disk.copy()
       raiddisks.append(disk['name'])
       if disk['name'] in freedisks:
-       raidsdict['free']['disks'].remove(disk['name'])
+       freedisks.pop(disk['name'], None)
+       if 'free' in raidsdict and 'disks' in raidsdict['free'] and disk['name'] in raidsdict['free']['disks']:
+        raidsdict['free']['disks'].remove(disk['name'])
    poolvolumes = []
    poolsdict[pool['name']]['volumes'] = poolvolumes
    for volume in pool['volumes']:
@@ -219,6 +221,9 @@ def getall(leadip, alldsks='0'):
  print('raids', raidsdict)
  return {'hosts':hostsdict, 'pools':poolsdict, 'raids':raidsdict, 'disks':disksdict, 'volumes':volumesdict, 'snapshots':snapshotsdict, 'snapperiods':snapperiodsdict}
 
+def initallphy(ipadd):
+    global hostip
+    hostip = ipadd
  
 if __name__=='__main__':
  hostip = sys.argv[1]

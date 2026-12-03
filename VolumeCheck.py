@@ -38,7 +38,7 @@ def getdirtyvols(vtype, etcds, replis, dockers):
     for res in result:
         reslist=res.split('/')
         ippos = getippos(vtype)
-        if reslist[-1] == 'active':
+        if reslist[-1] in ('active', 'true', '1'):
             if reslist[1] in str(etcddisabled):
                 dirtyset.add(res)
         else:
@@ -51,7 +51,7 @@ def getdirtyvols(vtype, etcds, replis, dockers):
             dckrip = dckr.split(' ')[-1].split('-')[-1]
             if dckrip != reslist[ippos]:
                 continue
-            if reslist[ippos] in dckr and reslist[-1] =='active':
+            if reslist[ippos] in dckr and reslist[-1] in ('active', 'true', '1'):
                 dckrname=dckr.split(' ')[-1]
                 cmdline = 'docker inspect '+dckrname
                 result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
@@ -62,7 +62,7 @@ def getdirtyvols(vtype, etcds, replis, dockers):
                     print('reslist1',reslist[1], dckrname)
                     print('gggggggggggggggggggggggggggggggggggggggggg')
                     dirtyset.add(res)
-        if reslist[ippos] not in dockers and 'active' in reslist[-1]:
+        if reslist[ippos] not in dockers and (reslist[-1] in ('active', 'true', '1')):
             dirtyset.add(res)
     print('dirtyset', dirtyset)
     return dirtyset
@@ -91,7 +91,7 @@ def nfs( etcds, replis, exports):
                         put(leaderip,'volumes/NFS/'+myhost+'/'+pool+'/'+vol,exportetc)
                         flag = 1
                 else:
-                    if 'active' in exportetcactive: 
+                    if 'active' in exportetcactive or 'true' in exportetcactive:
                         with open('/TopStordata/exportip.'+vol+'_'+exportetcip, 'w') as fip:
                             fip.write(line)
                         cmdline = '/TopStor/nfs.sh '+exportetcip+' '+exportetcsub
@@ -248,5 +248,9 @@ if __name__=='__main__':
    
  
   etcds = get(etcdip, 'volumes','--prefix')
+  if len(etcds) == 0 or etcds == ['_1']:
+   etcds = get(leaderip, 'volumes','--prefix')
   replis = get(etcdip, 'replivol','--prefix')
+  if len(replis) == 0 or replis == ['_1']:
+   replis = get(leaderip, 'replivol','--prefix')
   volumecheck(etcds, replis)

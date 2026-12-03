@@ -19,8 +19,12 @@ def grpfninit(ldr,ldrip,hst,hstip,pprt='-1'):
 
 def thread_add(user,syncip,pullsync='pullavail'):
  global allusers, leader ,leaderip, myhost, myhostip
+ if user == '_1' or not user or not isinstance(user, (list, tuple)) or len(user) < 2:
+  return
  username=user[0].replace('usersigroup/','')
  if 'Everyone' == username:
+  return
+ if len(user[1].split('/')) < 3:
   return
  groupusers=user[1].split('/')[2]
  if groupusers=='no':
@@ -85,9 +89,12 @@ def onegroupsync(oper,usertosync,tosync='pullavail'):
     syncip = myhostip
  if oper == 'Add':
     if 'pullsync' in tosync:
-        user=getnoport(leaderip, pport, 'usersigroup', usertosync)[0]
+        res=getnoport(leaderip, pport, 'usersigroup', usertosync)
     else:
-        user=get(leaderip,'usersigroup', usertosync)[0]
+        res=get(leaderip,'usersigroup', usertosync)
+    if not res or res[0] == '_1':
+        return
+    user=res[0]
     thread_add(user,syncip)
  else:
     user = usertosync

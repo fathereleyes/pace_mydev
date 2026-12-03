@@ -1,7 +1,7 @@
 #!/usr/bin/sh
 fapipy() {
 cd /TopStor
- docker exec flask /TopStor/fapi.py 
+ docker exec flask /TopStor/fapi.py >> /TopStordata/flask_stdout.log 2>&1
 }
 
 while true;
@@ -11,4 +11,3 @@ do
  # API must be started right away (10 s here was up to 10 s of the fail over time)
  sleep 2 
 done
-
