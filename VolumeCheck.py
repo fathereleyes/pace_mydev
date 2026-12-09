@@ -130,11 +130,13 @@ def cifs( etcds, replis, dockers):
  print('cccccccccccccccccccccccccccccc')
  print('dirty',dirtyset)
  print('cccccccccccccccccccccccccccccc')
+ # one share container serves every share of an address and cifs.py builds it from all of them: rebuild it ONCE per
+ # address (test 643 step 3). Per share, each run removed the container the run before had just built (N outages).
+ # All records are written first, so the one rebuild sees every share of the address.
+ byip = {}
  for res in dirtyset:
    reslist=res.split('/')
    print('update',reslist[1])
-   cmdline = '/TopStor/undockerthis.sh '+reslist[7]
-   result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
    if 'DOMAIN' in str(res):
     left='volumes/CIFS_'+reslist[9]+'/'+myhost+'/'+'/'.join(reslist[0:2])
    else:
@@ -142,6 +144,11 @@ def cifs( etcds, replis, dockers):
    put(leaderip, left,res)
    print('tosync this',leaderip, left,res)
    dosync('sync/volumes/_'+myhost+'/request','volumes_'+str(stamp()))
+   byip.setdefault(reslist[7], res)
+ for res in byip.values():
+   reslist=res.split('/')
+   cmdline = '/TopStor/undockerthis.sh '+reslist[7]
+   result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
    if 'DOMAIN' in str(res):
      cmdline='/TopStor/cifs.py '+leader+' '+leaderip+' '+myhost+' '+myhostip+' '+etcdip+' '+reslist[0]+' '+reslist[1]+' '+reslist[7]+' '+reslist[8]+' CIFS_'+reslist[9]+' '+' '.join(reslist[9:])
 
@@ -159,14 +166,18 @@ def homes(etcds, replis, dockers):
  print('hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh')
  print('dirty',dirtyset)
  print('hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh')
+ byip = {}   # one rebuild per address, as in cifs() above
  for res in dirtyset:
    reslist=res.split('/')
    print('update',reslist[1])
-   cmdline = '/TopStor/undockerthis.sh '+reslist[7]
-   result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
    left='volumes/HOMEE/'+myhost+'/'+'/'.join(reslist[0:2])
    put(leaderip, left,res)
    dosync('sync/volumes/_'+myhost+'/request','volumes_'+str(stamp()))
+   byip.setdefault(reslist[7], res)
+ for res in byip.values():
+   reslist=res.split('/')
+   cmdline = '/TopStor/undockerthis.sh '+reslist[7]
+   result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
    cmdline='/TopStor/cifs.py '+leader+' '+leaderip+' '+myhost+' '+myhostip+' '+etcdip+' '+reslist[0]+' '+reslist[1]+' '+reslist[7]+' '+reslist[8]+' HOMEE '+' '.join(reslist[9:])
    print('home cifs: '+cmdline)
    result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
