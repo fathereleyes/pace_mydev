@@ -3,7 +3,8 @@
 #exit
 ##########################
 cd /pace
-echo $@ > /root/addzfsvol
+# the chappas slot ($7) is masked in the dump (QSD5.323: it holds a placeholder or the encrypted CHAP form, never in clear)
+( umask 077; echo $@ | awk '{$7="***"; print}' > /root/addzfsvol ); chmod 600 /root/addzfsvol
 #/pace/addzfsvolumeastarget.sh $pool'/'${vol} $ipaddr $portalport $targetiqn $chapuser $chappas
 pool=`echo $@ | awk '{print $1}'`
 vol=`echo $@ | awk '{print $2}'`
@@ -64,9 +65,10 @@ targetcli iscsi/iqn${iqn}/${tpg} set attribute demo_mode_write_protect=0
 targetcli iscsi/iqn${iqn}/${tpg} set attribute cache_dynamic_acls=1
 # only the initiators listed on the LUN (the acls created above) may log in: generate_node_acls=1 gave every other IQN a dynamic ACL with all LUNs mapped
 targetcli iscsi/iqn${iqn}/${tpg} set attribute generate_node_acls=0
-targetcli iscsi/iqn${iqn}/${tpg} set attribute authentication=0
-targetcli iscsi/iqn${iqn}/${tpg} set auth userid=$chapuser 
-targetcli iscsi/iqn${iqn}/${tpg} set auth password=$chappas
+# QSD5.323 (test 653): CHAP is per initiator ACL (LIO checks the ACL's userid/password when authentication=1 and
+# generate_node_acls=0); the old tpg-level pair was never checked. iscsichap.sh writes the ACL credentials and the
+# authentication switch through configfs (no secret on a command line or in targetcli's log); no CHAP = authentication=0.
+/pace/iscsichap.sh apply $pool $vol $ipaddr $chapuser $chappas $target
 targetcli iscsi/iqn.2016-03.com.$ipdom:data/${tpg}/portals create $ipaddr $portalport 
 targetcli saveconfig
  #targetcli saveconfig /pacedata/targetconfig
