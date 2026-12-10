@@ -521,8 +521,8 @@ def spare2(*args):
  # imports first.  A pool that stays importable but is never imported holds the spares for at most zfslabels.HOLDMAX seconds.
  # imported = reported by a node that is up (the last report of a lost node may still be in etcd)
  readyhosts = str(get(leaderip, 'ready', '--prefix'))
- pending = pendingimports(Ctx(leaderip), [p for p, v in getall(leaderip)['pools'].items() if 'pree' not in p and str(v.get('host','')) in readyhosts])
- if holdspares(pending):
+ pending, waiting = pendingimports(Ctx(leaderip), [p for p, v in getall(leaderip)['pools'].items() if 'pree' not in p and str(v.get('host','')) in readyhosts])
+ if holdspares(pending, waiting):
     print('spare selection held, pools waiting for their import:', pending)
     return
  alloptimized = 'yes'

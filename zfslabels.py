@@ -173,7 +173,7 @@ def lognew(found):
                     f.write('%d not free: %s %s\n' % (stamp(), d, why))
             for d in old:
                 if d not in found:
-                    f.write('%d free again: %s\n' % (stamp(), d))
+                    f.write('%d no longer refused: %s (in a pool here now, gone, or free)\n' % (stamp(), d))
         with open(STATE, 'w') as f:
             json.dump(found, f)
     except Exception:
@@ -181,47 +181,51 @@ def lognew(found):
 
 
 def pendingimports(ctx, importedpools):
-    """{pool: reason} of the pools the cluster knows (ActPool/ or poolnxt/) that are imported on no node while 'zpool import' here
-    lists a pool of that name that can be imported (ONLINE/DEGRADED): a take over (or a stop) is in progress.  importedpools = names
-    of the pools that some node reports as imported (hosts/<host>/current)."""
+    """(pending, waiting): waiting = the pools the cluster knows (ActPool/ or poolnxt/) that no node reports as imported;
+    pending = {pool: reason} of those that 'zpool import' here lists with a state that can be imported (ONLINE/DEGRADED): a take
+    over (or a stop) is in progress.  importedpools = names of the pools that a node which is up reports (hosts/<host>/current)."""
     out = {}
     names = [p for p, v in ctx.known().items() if ('ActPool' in v or 'poolnxt' in v) and p not in importedpools and 'pree' not in p]
     if not names:
-        return out
+        return out, names
     sc = ctx.scan()
     if sc is None:
-        return dict((p, 'zpool import gave no answer') for p in names)
+        return dict((p, 'zpool import gave no answer') for p in names), names
     for p in names:
         ids = [pid for pn, pid, st in sc if pn == p and st in ('ONLINE', 'DEGRADED')]
         if ids:
             out[p] = 'not imported on any node, importable here (id ' + ','.join(ids) + ', ActPool ' + ctx.known()[p].get('ActPool', '-') + ', poolnxt ' + ctx.known()[p].get('poolnxt', '-') + ')'
-    return out
+    return out, names
 
 
-def holdspares(pending):
-    """True while a pending import should hold the spare selection; at most HOLDMAX seconds per pool (first seen time kept in
-    /root/sparehold.state), so a pool that can never be imported does not block the spares of the others for ever."""
+def holdspares(pending, waiting):
+    """True while a pending import should hold the spare selection; at most HOLDMAX seconds per pool.  The first time a pool was
+    seen pending is kept in /root/sparehold.state while the pool stays waiting (known, imported nowhere) - 'zpool import' does not
+    list every pool in every scan, so a pool that can never be imported must not restart its time - and dropped once it is
+    imported (or no longer known)."""
     try:
         with open(HOLDSTATE) as f:
             seen = json.load(f)
     except Exception:
         seen = {}
     now = stamp()
-    new = dict((p, seen.get(p, now)) for p in pending)
+    new = dict((p, seen[p]) for p in waiting if p in seen)
+    for p in pending:
+        new.setdefault(p, now)
     if new != seen:
         try:
             with open(HOLDSTATE, 'w') as f:
                 json.dump(new, f)
             with open(LOG, 'a') as f:
-                for p in pending:
+                for p in new:
                     if p not in seen:
-                        f.write('%d spare selection held: %s %s\n' % (now, p, pending[p]))
+                        f.write('%d spare selection held (at most %d s): %s %s\n' % (now, HOLDMAX, p, pending.get(p, '')))
                 for p in seen:
-                    if p not in pending:
-                        f.write('%d spare hold ended: %s\n' % (now, p))
+                    if p not in new:
+                        f.write('%d spare hold ended (imported or no longer known): %s\n' % (now, p))
         except Exception:
             pass
-    return any(now - new[p] < HOLDMAX for p in new)
+    return any(p in new and now - new[p] < HOLDMAX for p in pending)
 
 
 if __name__ == '__main__':
@@ -235,4 +239,4 @@ if __name__ == '__main__':
     for d in disks:
         lab = readlabel(d)
         print(d, (lab or {}).get('name', '-'), (lab or {}).get('pool_guid', '-'), (lab or {}).get('txg', '-'), '=>', foreignreason(d, ctx, lab) or 'FREE')
-    print('pending imports:', pendingimports(ctx, list(ctx.imported().keys())))
+    print('pending imports (pools imported on THIS node only counted as imported):', pendingimports(ctx, list(ctx.imported().keys()))[0])
