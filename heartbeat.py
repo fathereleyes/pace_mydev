@@ -77,20 +77,20 @@ LOSTSECS = 12
 LOSTROUNDS = 3
 
 def answers(ip):
-    # True when ip answers on the etcd port (nmap) or to ping
+    # True when ip answers on the etcd port (nmap) or to ping; every probe has a timeout (an nmap without one hung for ever)
     ip = str(ip)
     if not ip or 'dhcp' in ip or '.' not in ip:
         return False
     res = ''
     try:
         cmdline='nmap --max-rtt-timeout 500ms -n -p 2379 '+ip
-        res=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
+        res=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT,timeout=10).decode('utf-8')
     except Exception:
         res = ''
     if ('Host is up' in res) or ('/tcp open' in res):
         return True
     try:
-        subprocess.check_output(['ping','-c','1','-w','1',ip],stderr=subprocess.STDOUT)
+        subprocess.check_output(['ping','-c','1','-w','1',ip],stderr=subprocess.STDOUT,timeout=5)
         return True
     except Exception:
         return False
@@ -127,7 +127,7 @@ def clusteripanswered(clusterip):
         if 'dev' not in route:
             return False
         dev = route[route.index('dev')+1]
-        r = subprocess.run(['arping','-D','-c','3','-w','4','-I',dev,ip],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        r = subprocess.run(['arping','-D','-c','3','-w','4','-I',dev,ip],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=10)
         return r.returncode != 0 and 'reply' in r.stdout.decode('utf-8').lower()
     except Exception:
         return False
