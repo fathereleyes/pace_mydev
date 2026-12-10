@@ -558,7 +558,7 @@ def spare2(*args):
       print('adiskname:',adiskname)
       # QSD5.325: '-f' overrides ZFS's own "is part of exported pool" refusal, so the label of the new disk is checked right before
       # the replace/attach: a disk that carries a label of another pool the cluster knows (or that 'zpool import' lists) is refused
-      why = foreignreason(adiskname, Ctx(leaderip))
+      why = foreignreason(adiskname, Ctx(leaderip), target=poolname)
       if why:
          print('refused: the new disk',adiskname,'for',poolname,'is not free:',why)
          try:
@@ -656,7 +656,9 @@ def spare2(*args):
         faultyreplaceflag = solvefaultyreplace(raid)
         if faultyreplaceflag > 0:
             continue
-        diskwindow = alldisks.copy()
+        # QSD5.325: a free disk that is the former leg of ANOTHER pool (putzpool 'zfslabel') is kept to heal that pool (seen in the
+        # local test of 656: P1 took pool2's returning leg while pool2 waited degraded for it)
+        diskwindow = dict((k, v) for k, v in alldisks.items() if v.get('zfslabel', '') in ('', raid['pool']))
         for disk in raid['disklist']:
             if 'dm-' not in disk['name'] and disk['changeop'] in ['ONLINE']:
                 diskwindow[disk['name']] = disk

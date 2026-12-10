@@ -7,7 +7,7 @@ from etcdput import etcdput as put
 from etcdgetpy import etcdget as get 
 from etcddel import etcddel as dels 
 from os.path import getmtime
-from zfslabels import Ctx, foreignreason, lognew
+from zfslabels import Ctx, foreignreason, lognew, readlabel, staleleg
 
 # Real capacity of a pool in operation: at 90 percent used (used / (used + available) of the pool dataset) a warning goes to the
 # log and the notifications, and again every 2 hours while the pool stays above 90 percent.  The time of the last warning is kept
@@ -376,7 +376,10 @@ def putzpool():
    
    if z[6] in str(zpool):
     continue
-   why = foreignreason(devname, labelctx)
+   zlab = readlabel(devname)
+   why = foreignreason(devname, labelctx, zlab)
+   # a former leg of a pool imported here is free, but only to heal that pool (selectspare.py reads 'zfslabel')
+   ddict['zfslabel'] = staleleg(zlab, labelctx)
    if why:
     foreign[this_disk_name+' ('+devname+', host '+host+')'] = why
     continue

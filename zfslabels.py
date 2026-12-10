@@ -129,10 +129,23 @@ class Ctx:
         return self._scan
 
 
-def foreignreason(disk, ctx, lab='unread'):
-    """'' when the disk may be used as a free disk, else why not.  Free: no ZFS label, a label of a DESTROYED pool, or a stale
-    former leg of a pool imported here (same pool guid, its vdev guid no longer in the pool).  Not free: a member of a pool imported
-    here, a label of a pool the cluster knows (etcd), or a label of a pool that 'zpool import' lists."""
+def staleleg(lab, ctx):
+    """name of the pool imported here whose former leg the disk is (same pool guid, its vdev guid no longer in the pool: the leg of
+    a node that was away, replaced by a dm stub meanwhile); '' otherwise.  Such a disk may heal ITS pool only."""
+    if not lab:
+        return ''
+    name, pguid = lab.get('name', ''), lab.get('pool_guid', '')
+    imp = ctx.imported()
+    if name in imp and imp[name] == pguid and lab.get('guid') not in ctx.members(name):
+        return name
+    return ''
+
+
+def foreignreason(disk, ctx, lab='unread', target=None):
+    """'' when the disk may be used as a free disk (for pool `target` when given), else why not.  Free: no ZFS label, a label of a
+    DESTROYED pool, or a stale former leg of a pool imported here (same pool guid, its vdev guid no longer in the pool) - for that
+    pool only when `target` is given.  Not free: a member of a pool imported here, a label of a pool the cluster knows (etcd), or a
+    label of a pool that 'zpool import' lists."""
     if lab == 'unread':
         lab = readlabel(disk)
     if not lab:
@@ -142,6 +155,8 @@ def foreignreason(disk, ctx, lab='unread'):
     if name in imp and imp[name] == pguid:
         if lab.get('guid') in ctx.members(name):
             return 'member of imported pool ' + name
+        if target is not None and target != name:
+            return 'former leg of pool ' + name + ' (kept to heal that pool, not ' + str(target) + ')'
         return ''
     if str(fillstate(lab).get('state', '')) == '2':
         return ''
