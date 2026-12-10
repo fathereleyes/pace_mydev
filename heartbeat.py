@@ -69,6 +69,69 @@ def leadernextlead(knowns):
  dels(leaderip,'sync/nextlead/Add_er','--prefix')
  dosync('sync/nextlead/Add_er_'+choice[0]+'::'+choice[1]+'/request','nextlead_'+str(stamp()))
 
+# A node is lost only when NOTHING of it answers for LOSTSECS seconds in a row (at least LOSTROUNDS probe rounds),
+# on the cluster ip (leader) AND on its own node ip.  It used to be 2 tries of the cluster ip only (~3-5 s): a leader
+# whose bond0 was re-activated by a share create (~3 s without addresses, test 649 step 1) was taken over while alive,
+# and both nodes held the cluster ip (split-brain).
+LOSTSECS = 12
+LOSTROUNDS = 3
+
+def answers(ip):
+    # True when ip answers on the etcd port (nmap) or to ping
+    ip = str(ip)
+    if not ip or 'dhcp' in ip or '.' not in ip:
+        return False
+    res = ''
+    try:
+        cmdline='nmap --max-rtt-timeout 500ms -n -p 2379 '+ip
+        res=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
+    except Exception:
+        res = ''
+    if ('Host is up' in res) or ('/tcp open' in res):
+        return True
+    try:
+        subprocess.check_output(['ping','-c','1','-w','1',ip],stderr=subprocess.STDOUT)
+        return True
+    except Exception:
+        return False
+
+def confirmlost(host, ips):
+    # probe every ip of host until one answers (not lost) or LOSTSECS/LOSTROUNDS of consecutive failures (lost)
+    ips = [ str(ip) for ip in dict.fromkeys(ips) if ip and '.' in str(ip) ]
+    start = stamp()
+    rounds = 0
+    while True:
+        rounds += 1
+        for ip in ips:
+            if answers(ip):
+                if rounds > 1:
+                    with open('/root/heartproblem','a') as f:
+                        f.write('\n'+str(stamp())+' '+host+' answers again on '+ip+' after '+str(rounds-1)+' failed rounds: not lost\n')
+                return False
+        if rounds >= LOSTROUNDS and stamp() - start >= LOSTSECS:
+            with open('/root/heartproblem','a') as f:
+                f.write('\n'+str(stamp())+' '+host+' '+' '.join(ips)+' no answer for '+str(int(stamp()-start))+'s ('+str(rounds)+' rounds)\n')
+            return True
+        sleep(1)
+
+def clusteripanswered(clusterip):
+    # duplicate address detection: does any OTHER machine still answer ARP for the cluster ip?  (True = yes, refuse)
+    ip = str(clusterip).split('/')[0]
+    if not ip or '.' not in ip:
+        return False
+    try:
+        mine = subprocess.run(['ip','-o','-4','addr','show'],stdout=subprocess.PIPE).stdout.decode('utf-8')
+        if (' '+ip+'/') in mine:
+            return False
+        route = subprocess.run(['ip','-o','-4','route','get',ip],stdout=subprocess.PIPE).stdout.decode('utf-8').split()
+        if 'dev' not in route:
+            return False
+        dev = route[route.index('dev')+1]
+        r = subprocess.run(['arping','-D','-c','3','-w','4','-I',dev,ip],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        return r.returncode != 0 and 'reply' in r.stdout.decode('utf-8').lower()
+    except Exception:
+        return False
+
 def hostlost(host, hostip):
                 global etcd, leader ,leaderip, myhost, myhostip, nextleader, nextleaderip
                 with open('/root/heartproblem','a') as f:
@@ -79,6 +142,20 @@ def hostlost(host, hostip):
                 # from this node's own etcd: asking the lost leader's etcd only waited 2 s for the timeout and returned nothing
                 clusterip = get(etcd,'namespace/mgmtip')[0]
                 if host == leader:
+                    # take-over guard: before anything is changed, make sure the old leader is really gone.  If
+                    # its node ip answers, or anybody still answers ARP for the cluster ip, refuse and stay a member.
+                    leadernodeip = str(get(etcd,'ready/'+host)[0])
+                    why = ''
+                    if answers(leadernodeip):
+                        why = 'its node ip '+leadernodeip+' answers'
+                    elif clusteripanswered(leaderip):
+                        why = 'the cluster ip '+leaderip+' is still answered (arping -D)'
+                    if why:
+                        print('take over refused:', host, why)
+                        with open('/root/heartproblem','a') as f:
+                            f.write('\n'+str(stamp())+' take over of '+host+' refused: '+why+'\n')
+                        subprocess.run(['docker','exec','etcdclient','/TopStor/logmsg.py','Partfa05','warning','system',myhost,host],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        return
                     dels(myhostip, 'pools',host)
                     dels(myhostip, 'vol',host)
                     print('leader lost. nextleader is ',nextleader, 'while my host',myhost)
@@ -108,9 +185,7 @@ def hostlost(host, hostip):
                             break
                         sleep(1)
                         print('chceking new leader')
-                        cmdline='nmap --max-rtt-timeout 500ms -n -p '+port+' '+leaderip 
-                        result=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
-                        if ('Host is up' or 'open' ) in result:
+                        if answers(leaderip):
                             result = (host,'ok')
                         else:
                             result = (host,'lost')
@@ -160,7 +235,10 @@ def heartbeat(*args):
             continue
         knownsn = len(knowns)
         if tries < 10: 
-           hostlost(leader, leaderip)
+           # this node's etcd gave no 'ready' list: a take over only when the leader itself is confirmed lost
+           if myhost != leader and confirmlost(leader, [leaderip, str(get(myhostip,'ready/'+leader)[0])]):
+               hostlost(leader, leaderip)
+           continue
         elif myhost == leader:
            leadernextlead(knowns)
         for known in knowns:
@@ -172,34 +250,10 @@ def heartbeat(*args):
             else:
                 hostip = known[1]
             print('nmapping')
-            result = 'failed'
-            tries = 0
-            while tries < 2:
-                tries +=1
-                try:
-                    cmdline='nmap --max-rtt-timeout 500ms -n -p '+port+' '+hostip 
-                    res=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
-                except:
-                    result=(host,'doubt')
-                if ('Host is up' or 'open' ) in res:
-                    result = (host,'ok')
-                else:
-                    result = (host,'doubt')
-                if 'doubt' in str(result):
-                    print('ddddddddddddddddddddddddd')
-                    cmdline='ping -w 1 '+hostip 
-                    print(cmdline)
-                    try:
-                        subprocess.check_output(cmdline.split())
-                    except subprocess.CalledProcessError as e:
-                        result=(host,'lost')
-                if 'ok' in str(result):
-                    break
-                sleep(1)
-            print(result)
-            if 'ok' not in str(result):
+            # the leader: its cluster ip AND its own node ip (ready/<leader>); a member: its node ip
+            if confirmlost(host, [hostip, str(known[1])]):
                 with open('/root/heartproblem','a') as f:
-                        f.write('OK:\n'+host+' '+res)
+                        f.write('OK:\n'+host+' '+hostip+' lost\n')
                 hostlost(host, hostip)
                 break
     print(leader ,leaderip, myhost, myhostip)
