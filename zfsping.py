@@ -249,14 +249,21 @@ def remknownproc():
 #  print('EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE')
 
 def activeusersproc():
- global leader, myhost
+ # client connections of this node's shares -> etcd connections/<host>/<volume> (API volumes/connections); every task runs in
+ # a fresh worker of the pool, so the period (~15 s) is kept by the time stamp of a file
+ global leader, leaderip, myhost
  try:
-  activeusers(leader, myhost)
+  stampfile = '/tmp/activeusers.stamp'
+  if os.path.exists(stampfile) and stamp() - os.path.getmtime(stampfile) < 15:
+   return
+  with open(stampfile, 'w') as f:
+   f.write(str(stamp()))
+  activeusers(leader, myhost, leaderip)
  except Exception as e:
   print('EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE')
   print(' in activeusers:',e)
   with open('/root/pingerr','a') as f:
-   f.write(e)
+   f.write(str(e)+chr(10))
   print('EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE')
 
 def spaceopti():
@@ -267,7 +274,7 @@ def spaceopti():
 
 #loopers = [ addknownproc, remknownproc, activeusersproc, iscsiwatchdogproc, putzpoolproc, addactiveproc, selectimportproc, zpooltoimportproc , volumecheckproc, selectspareproc , syncrequestproc ]
 loopers = [ zpooltoimportproc, selectspareproc , putzpoolproc, spaceopti, croncallproc ]
-loopers = [  putzpoolproc, spaceopti ]
+loopers = [  putzpoolproc, spaceopti, activeusersproc ]
 #loopers = [ zpooltoimportproc, volumecheckproc, selectspareproc , putzpoolproc]
 
 def CommonTask(task):
