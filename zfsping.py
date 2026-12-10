@@ -266,6 +266,19 @@ def activeusersproc():
    f.write(str(e)+chr(10))
   print('EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE')
 
+def activeuserslooper():
+ # own process, started once by the main block: the load gate of the main loop below holds every looper for up to ~90 s while
+ # the load is high (a 2 cpu node is always above it), the client connection list has to stay current (~15 s)
+ global leader, leaderip
+ parent = os.getppid()
+ while os.getppid() == parent:     # ends with its zfsping
+  try:
+   leader = get(leaderip, 'leader')[0]
+  except Exception:
+   pass
+  activeusersproc()
+  sleep(15)
+
 def spaceopti():
     global etcdip
     space(etcdip)
@@ -331,6 +344,7 @@ if __name__=='__main__':
  leaderip = sys.argv[1]
  myhost = sys.argv[2]
  zfspinginit()
+ Process(target=activeuserslooper, daemon=True).start()
  dirty = get(etcdip, 'dirty','--prefix')
  for dic in dirtydic:
   if dic not in str(dirty):
