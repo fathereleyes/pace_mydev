@@ -519,7 +519,9 @@ def spare2(*args):
  # QSD5.325 (QC test 656 step 5): no spare selection while a pool of the cluster is imported on no node but can be imported (a take
  # over or a stop is in progress): its legs are not in any imported pool yet and must not be taken as spares.  The take over
  # imports first.  A pool that stays importable but is never imported holds the spares for at most zfslabels.HOLDMAX seconds.
- pending = pendingimports(Ctx(leaderip), [p for p in getall(leaderip)['pools'] if 'pree' not in p])
+ # imported = reported by a node that is up (the last report of a lost node may still be in etcd)
+ readyhosts = str(get(leaderip, 'ready', '--prefix'))
+ pending = pendingimports(Ctx(leaderip), [p for p, v in getall(leaderip)['pools'].items() if 'pree' not in p and str(v.get('host','')) in readyhosts])
  if holdspares(pending):
     print('spare selection held, pools waiting for their import:', pending)
     return
