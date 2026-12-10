@@ -1,4 +1,11 @@
 #!/usr/bin/bash
+# diskserial <disk serial or by-id name>: QSD5.325 - the LIO backstore gets a serial (vpd_unit_serial, hence the SCSI id
+# naa.6001405<serial> that the initiators see) that depends on the DISK only.  Without it LIO made a random serial at every
+# node start (docker_setup.sh clears the target config), so after a node return its disks had new ids (seen in QC test 656:
+# the by-id names of the pool legs changed, saveconfig.json was the empty 69-byte file).  Same scheme as caddtargetdisks.sh.
+diskserial() {
+	echo -n "$1" | md5sum | sed 's/^\(........\)\(....\)\(....\)\(....\)\(............\).*/\1-\2-\3-\4-\5/'
+}
 ######################
 #exit
 ##########################
@@ -48,7 +55,8 @@ for ddisk in  "${disks[@]}"; do
 		ordinary=`lsscsi -i | grep -w $ddisk | grep -v LIO | grep -v zd | awk '{print $NF}'`
 		#scsidisk=`ls -l /dev/disk/by-id/ | grep -w $ddisk | grep -v part | grep scsi | grep -v LIO | grep -v SLS | awk '{print $9}'`
 		scsidisk=`ls -l /dev/disk/by-id/ | grep -w $ddisk | grep -v part | grep scsi-$ordinary | awk '{print $9}'`
-  		targetcli backstores/block create ${ddisk}-${myhost} /dev/disk/by-id/$scsidisk
+  		dserial=`echo "$diskids" | grep -w $ddisk | awk '{print $2}'`
+  		targetcli backstores/block create name=${ddisk}-${myhost} dev=/dev/disk/by-id/$scsidisk wwn=`diskserial ${dserial:-$scsidisk}`
 		flag=1
 		
 	else
@@ -114,7 +122,7 @@ for ddisk in "${disks[@]}"; do
  echo $currentdisks | grep $devdisk-$myhost &>/dev/null
  if [ $? -ne 0 ]; then
   pdisk=`ls /dev/disk/by-id/ | grep $idisk | grep -v part | grep scsi | head -1`
-  targetcli backstores/block create ${devdisk}-${myhost} /dev/disk/by-id/$pdisk
+  targetcli backstores/block create name=${devdisk}-${myhost} dev=/dev/disk/by-id/$pdisk wwn=`diskserial ${idisk:-$pdisk}`
   flag=1
  else
   echo $devdisk-$myhost is already created in the backstores/block 

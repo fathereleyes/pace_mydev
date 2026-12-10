@@ -14,6 +14,7 @@ from copy import deepcopy
 #from deltolocal import deltolocal as delstolocal
 #from poolall import getall as getall
 from allphysicalinfo import getall 
+from zfslabels import Ctx, foreignreason, pendingimports, holdspares, LOG as LABELLOG
 from time import sleep
 from sendhost import sendhost
 from time import time as stamp
@@ -515,6 +516,13 @@ def spare2(*args):
  
  initputzpool(leader, leaderip, myhost, myhostip)
  putzpool()
+ # QSD5.325 (QC test 656 step 5): no spare selection while a pool of the cluster is imported on no node but can be imported (a take
+ # over or a stop is in progress): its legs are not in any imported pool yet and must not be taken as spares.  The take over
+ # imports first.  A pool that stays importable but is never imported holds the spares for at most zfslabels.HOLDMAX seconds.
+ pending = pendingimports(Ctx(leaderip), [p for p in getall(leaderip)['pools'] if 'pree' not in p])
+ if holdspares(pending):
+    print('spare selection held, pools waiting for their import:', pending)
+    return
  alloptimized = 'yes'
  needtoreplace = get(leaderip, 'needtoreplace', '--prefix') 
  if len(needtoreplace) > 0:
@@ -546,6 +554,19 @@ def spare2(*args):
       print('rmdisk:',rmdiskname)
       print('raidname:',raidname)
       print('adiskname:',adiskname)
+      # QSD5.325: '-f' overrides ZFS's own "is part of exported pool" refusal, so the label of the new disk is checked right before
+      # the replace/attach: a disk that carries a label of another pool the cluster knows (or that 'zpool import' lists) is refused
+      why = foreignreason(adiskname, Ctx(leaderip))
+      if why:
+         print('refused: the new disk',adiskname,'for',poolname,'is not free:',why)
+         try:
+            with open(LABELLOG,'a') as f:
+               f.write('%d replace refused: %s for %s %s: %s\n' % (stamp(), adiskname, poolname, raidname, why))
+         except Exception:
+            pass
+         dels(leaderip,'ask/needtoreplace',adiskname)
+         dels(leaderip,'needtoreplace',adiskname)
+         continue
       if 'mirror-temp' in raidname:
          cmdline2=['/sbin/zpool', 'attach','-f', poolname, rmdiskname,adiskname]
       elif '_1' in rmdiskname:

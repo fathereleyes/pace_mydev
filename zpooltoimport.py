@@ -81,6 +81,67 @@ def poolishere(pool):
  return os.path.exists('/proc/spl/kstat/zfs/'+pool)
 
 
+def importlog(pool, text, once=False):
+ # /root/zpooltoimport.log; once=True: the same text for the same pool is written only once (the import is retried every 9 s)
+ state = '/root/zpooltoimport.state'
+ try:
+  if once:
+   try:
+    with open(state) as f:
+     seen = f.read().split('\n')
+   except OSError:
+    seen = []
+   if pool+' '+text in seen:
+    return
+   with open(state,'a') as f:
+    f.write(pool+' '+text+'\n')
+  with open('/root/zpooltoimport.log','a') as f:
+   f.write(str(stamp())+' '+pool+' '+text+'\n')
+ except Exception:
+  pass
+
+
+def scanids(pool):
+ # ids (and states) of the pools named <pool> that 'zpool import' lists here
+ try:
+  out = subprocess.run(['timeout','90','/sbin/zpool','import'],stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout.decode('utf-8','replace')
+ except Exception:
+  return []
+ ids, name, pid = [], '', ''
+ for line in out.split('\n'):
+  w = line.split()
+  if len(w) >= 2 and w[0] == 'pool:':
+   name = w[1]
+  elif len(w) >= 2 and w[0] == 'id:':
+   pid = w[1]
+  elif len(w) >= 2 and w[0] == 'state:' and name == pool:
+   ids.append(pid+'('+w[1]+')')
+ return ids
+
+
+def refreshactpool(mypools, poouids):
+ # QSD5.325: ActPool/<pool> must be the id of the pool as it is on its disks: the take over imports by that id.  For a pool imported
+ # here (and online, no reguid pending) a different stored id is replaced by the real one (and synced).  Test 656 found
+ # ActPool/<pool> = an id that no disk carried, so the pool could not be taken over.
+ for v in mypools:
+  pool = v.get('name','')
+  if 'pdhcp' not in pool or pool in str(poouids) or not poolishere(pool) or not poolonline(pool):
+   continue
+  try:
+   guid = subprocess.run(['/sbin/zpool','get','-H','-o','value','guid',pool],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30).stdout.decode('utf-8').strip()
+  except Exception:
+   continue
+  if not guid.isdigit():
+   continue
+  act = str(get(leaderip,'ActPool/'+pool)[0])
+  if act == guid or 'not reachable' in act:
+   continue
+  put(leaderip,'ActPool/'+pool,guid)
+  dels(leaderip,'sync/ActPool', pool)
+  dosync('actpool_', 'sync/ActPool/Add_'+pool+'_'+guid+'/request','actpool_'+str(stamp()))
+  importlog(pool, 'ActPool refreshed from the imported pool: '+act+' -> '+guid)
+
+
 def memberimportdir(pool, disks):
  # a directory of symlinks to the by-id devices (and their partitions) of the disks etcd lists in <pool>; '' when none is present
  import glob
@@ -149,6 +210,7 @@ def zpooltoimport(*args):
             dels(etcdip, 'poouids/'+pool) 
         else:
             print('pool not ready yet')
+ refreshactpool(mypools, poouids)
  if myhost not in str(needtoimport):
   print(needtoimport)
   print('no need to import a pool here')
@@ -156,7 +218,9 @@ def zpooltoimport(*args):
  else:
   for poolline in needtoimport:
    pool = poolline[0].replace('poolnxt/','')
-   if pool in str(pools):
+   # exact name: 'pool in str(pools)' was a substring test (a pool whose name is part of another pool's name, volume or disk
+   # record was never imported)
+   if pool in [v.get('name') for v in pools]:
     continue
    if foreignpool(pool):
     print('pool of another cluster, not imported', pool)
@@ -177,8 +241,19 @@ def zpooltoimport(*args):
    # before the import, so one failed first try (the disk session of the survivor was not up yet after a take over) orphaned the pool for ever.
    print(cmdline)
    put(leaderip, 'pools/'+pool,myhost)
-   res = subprocess.run(cmdline.split(),stdout=subprocess.PIPE)
+   res = subprocess.run(cmdline.split(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
    result = res.stdout.decode('utf-8')
+   if res.returncode != 0 and poolid != pool:
+    # QSD5.325 (QC test 656 step 5): ActPool/<pool> held an id that no disk carried any more, so this import failed every 9 s and the
+    # pool was never taken over (its exported legs were then taken as spares by another pool).  Fall back to the pool NAME, but
+    # only from the member directory (the disks etcd lists in this pool): a stale leg set elsewhere may carry the same name.
+    why = res.stderr.decode('utf-8','replace').strip()
+    if impdir:
+     cmdline = '/usr/sbin/zpool import -d '+impdir+' '+pool
+     res = subprocess.run(cmdline.split(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+     importlog(pool, 'import by ActPool id '+poolid+' failed ('+why+'); by name from the member dir: rc='+str(res.returncode)+' '+res.stderr.decode('utf-8','replace').strip())
+    else:
+     importlog(pool, 'import by ActPool id '+poolid+' failed ('+why+'); no member dir, not imported by name; zpool import lists '+pool+' as '+','.join(scanids(pool)), once=True)
    sleep(1)
    cmdline= '/usr/sbin/zpool status  '
    result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')

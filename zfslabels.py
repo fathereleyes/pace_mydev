@@ -1,0 +1,238 @@
+#!/usr/bin/python3
+# QSD5.325 (QC test 656 step 5): a disk that no IMPORTED pool lists is not automatically free.  During a take over the pools of the
+# lost node are imported nowhere for a while (and a stopped node exports its pools): their legs on the survivor were reported
+# 'free' by putzpool.py, and selectspare.py 'zpool replace -f'-ed one of them into another degraded pool; '-f' overrides ZFS's own
+# "is part of exported pool" refusal, so that pool was destroyed.  These helpers read the ZFS label on the disk and say whether the
+# disk belongs to a pool that the cluster knows (ActPool/, poolnxt/, pools/ in etcd) or that 'zpool import' lists, and whether a
+# pool of the cluster is waiting to be imported (spare selection waits for that import).
+import os, subprocess, json
+from time import time as stamp
+
+LOG = '/root/foreigndisks.log'
+STATE = '/root/foreigndisks.state'
+HOLDSTATE = '/root/sparehold.state'
+HOLDMAX = 600        # seconds a pending import holds the spare selection at most (a pool that can never be imported must not stop it for ever)
+
+
+def _run(args, t=30):
+    try:
+        r = subprocess.run(['timeout', str(t)] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return r.returncode, r.stdout.decode('utf-8', 'replace'), r.stderr.decode('utf-8', 'replace')
+    except Exception as e:
+        return 1, '', str(e)
+
+
+def devpaths(disk):
+    """candidate block devices (partition first) of a disk given as 'scsi-<id>', '/dev/disk/by-id/...', 'sdX' or '/dev/sdX'"""
+    d = str(disk)
+    if d.startswith('/dev/'):
+        base = d
+    elif d.startswith('scsi-') or d.startswith('wwn-') or d.startswith('ata-'):
+        base = '/dev/disk/by-id/' + d
+    else:
+        base = '/dev/' + d
+    if base.startswith('/dev/disk/by-id/'):
+        return [base + '-part1', base]
+    return [base + '1', base]
+
+
+def readlabel(disk):
+    """{'name','pool_guid','guid','state','txg','dev'} of the ZFS label on the disk, None when it carries no ZFS label.
+    blkid -p (no cache) gives name and guids; state and txg are read later by fillstate() (zdb -l) when needed."""
+    for dev in devpaths(disk):
+        if not os.path.exists(dev):
+            continue
+        rc, out, err = _run(['/usr/sbin/blkid', '-p', '-o', 'export', dev], 20)
+        kv = dict(l.split('=', 1) for l in out.split('\n') if '=' in l)
+        if kv.get('TYPE') != 'zfs_member':
+            continue
+        return {'name': kv.get('LABEL', ''), 'pool_guid': kv.get('UUID', ''), 'guid': kv.get('UUID_SUB', ''), 'state': None, 'txg': '', 'dev': dev}
+    return None
+
+
+def fillstate(lab):
+    """state (0 active, 1 exported, 2 destroyed) and txg of the label, read with zdb -l only when needed"""
+    if lab.get('state') is not None:
+        return lab
+    lab['state'] = ''
+    rc, out, err = _run(['/usr/sbin/zdb', '-l', lab['dev']], 30)
+    seen = set()
+    for line in out.split('\n'):
+        w = line.strip().split(':', 1)
+        if len(w) == 2 and w[0] in ('state', 'txg') and w[0] not in seen:
+            lab[w[0]] = w[1].strip()
+            seen.add(w[0])
+    return lab
+
+
+class Ctx:
+    """per run cache of the cluster's pool knowledge (etcd and zpool readings are done once, when first needed)"""
+    def __init__(self, etcdip):
+        self.etcdip = etcdip
+        self._known = None
+        self._imported = None
+        self._members = {}
+        self._scan = None
+        self.etcdfail = False
+
+    def known(self):
+        """names of the pools this cluster knows: ActPool/, poolnxt/, pools/ keys"""
+        if self._known is None:
+            self._known = {}
+            try:
+                from etcdgetpy import etcdget as get
+                for pfx in ('ActPool/', 'poolnxt/', 'pools/'):
+                    rows = get(self.etcdip, pfx, '--prefix')
+                    if 'not reachable' in str(rows):
+                        self.etcdfail = True
+                    for row in rows:
+                        if isinstance(row, (list, tuple)) and len(row) > 1 and str(row[0]).startswith(pfx):
+                            self._known.setdefault(str(row[0])[len(pfx):], {})[pfx[:-1]] = str(row[1])
+            except Exception:
+                self.etcdfail = True
+        return self._known
+
+    def imported(self):
+        """{name: guid} of the pools imported on this node (this kernel)"""
+        if self._imported is None:
+            self._imported = {}
+            rc, out, err = _run(['/sbin/zpool', 'list', '-H', '-o', 'name,guid'], 30)
+            for line in out.split('\n'):
+                w = line.split()
+                if len(w) == 2:
+                    self._imported[w[0]] = w[1]
+        return self._imported
+
+    def members(self, pool):
+        """vdev guids of an imported pool ('zpool status -g')"""
+        if pool not in self._members:
+            rc, out, err = _run(['/sbin/zpool', 'status', '-g', pool], 30)
+            self._members[pool] = set(w for line in out.split('\n') for w in line.split()[:1] if w.isdigit())
+        return self._members[pool]
+
+    def scan(self):
+        """[(name, id, state)] of 'zpool import' (pools this node could import); None when the scan failed"""
+        if self._scan is None:
+            rc, out, err = _run(['/sbin/zpool', 'import'], 90)
+            if rc != 0 and out.strip() == '' and 'no pools available' not in err:
+                return None
+            secs = []
+            for line in out.split('\n'):
+                w = line.split()
+                if len(w) >= 2 and w[0] == 'pool:':
+                    secs.append([w[1], '', ''])
+                elif len(w) >= 2 and w[0] == 'id:' and secs:
+                    secs[-1][1] = w[1]
+                elif len(w) >= 2 and w[0] == 'state:' and secs:
+                    secs[-1][2] = w[1]
+            self._scan = [tuple(s) for s in secs]
+        return self._scan
+
+
+def foreignreason(disk, ctx, lab='unread'):
+    """'' when the disk may be used as a free disk, else why not.  Free: no ZFS label, a label of a DESTROYED pool, or a stale
+    former leg of a pool imported here (same pool guid, its vdev guid no longer in the pool).  Not free: a member of a pool imported
+    here, a label of a pool the cluster knows (etcd), or a label of a pool that 'zpool import' lists."""
+    if lab == 'unread':
+        lab = readlabel(disk)
+    if not lab:
+        return ''
+    name, pguid = lab.get('name', ''), lab.get('pool_guid', '')
+    imp = ctx.imported()
+    if name in imp and imp[name] == pguid:
+        if lab.get('guid') in ctx.members(name):
+            return 'member of imported pool ' + name
+        return ''
+    if str(fillstate(lab).get('state', '')) == '2':
+        return ''
+    if name in ctx.known() or ctx.etcdfail:
+        if ctx.etcdfail:
+            return 'label of pool ' + name + ' and etcd gave no answer'
+        return 'label of cluster pool ' + name + ' (pool guid ' + pguid + ', txg ' + str(lab.get('txg', '')) + ')'
+    sc = ctx.scan()
+    if sc is None:
+        return 'label of pool ' + name + ' and zpool import gave no answer'
+    if any(pguid == pid for pn, pid, st in sc):
+        return 'label of importable pool ' + name + ' (pool guid ' + pguid + ')'
+    return ''
+
+
+def lognew(found):
+    """found = {disk: reason}; a line in /root/foreigndisks.log for every disk whose reason is new or changed (logged once)"""
+    try:
+        with open(STATE) as f:
+            old = json.load(f)
+    except Exception:
+        old = {}
+    if old == found:
+        return
+    try:
+        with open(LOG, 'a') as f:
+            for d, why in found.items():
+                if old.get(d) != why:
+                    f.write('%d not free: %s %s\n' % (stamp(), d, why))
+            for d in old:
+                if d not in found:
+                    f.write('%d free again: %s\n' % (stamp(), d))
+        with open(STATE, 'w') as f:
+            json.dump(found, f)
+    except Exception:
+        pass
+
+
+def pendingimports(ctx, importedpools):
+    """{pool: reason} of the pools the cluster knows (ActPool/ or poolnxt/) that are imported on no node while 'zpool import' here
+    lists a pool of that name that can be imported (ONLINE/DEGRADED): a take over (or a stop) is in progress.  importedpools = names
+    of the pools that some node reports as imported (hosts/<host>/current)."""
+    out = {}
+    names = [p for p, v in ctx.known().items() if ('ActPool' in v or 'poolnxt' in v) and p not in importedpools and 'pree' not in p]
+    if not names:
+        return out
+    sc = ctx.scan()
+    if sc is None:
+        return dict((p, 'zpool import gave no answer') for p in names)
+    for p in names:
+        ids = [pid for pn, pid, st in sc if pn == p and st in ('ONLINE', 'DEGRADED')]
+        if ids:
+            out[p] = 'not imported on any node, importable here (id ' + ','.join(ids) + ', ActPool ' + ctx.known()[p].get('ActPool', '-') + ', poolnxt ' + ctx.known()[p].get('poolnxt', '-') + ')'
+    return out
+
+
+def holdspares(pending):
+    """True while a pending import should hold the spare selection; at most HOLDMAX seconds per pool (first seen time kept in
+    /root/sparehold.state), so a pool that can never be imported does not block the spares of the others for ever."""
+    try:
+        with open(HOLDSTATE) as f:
+            seen = json.load(f)
+    except Exception:
+        seen = {}
+    now = stamp()
+    new = dict((p, seen.get(p, now)) for p in pending)
+    if new != seen:
+        try:
+            with open(HOLDSTATE, 'w') as f:
+                json.dump(new, f)
+            with open(LOG, 'a') as f:
+                for p in pending:
+                    if p not in seen:
+                        f.write('%d spare selection held: %s %s\n' % (now, p, pending[p]))
+                for p in seen:
+                    if p not in pending:
+                        f.write('%d spare hold ended: %s\n' % (now, p))
+        except Exception:
+            pass
+    return any(now - new[p] < HOLDMAX for p in new)
+
+
+if __name__ == '__main__':
+    # zfslabels.py <etcdip> [disk ...]: dry run, prints the decision for every disk given (or every LIO disk)
+    import sys
+    ctx = Ctx(sys.argv[1])
+    disks = sys.argv[2:]
+    if not disks:
+        rc, out, err = _run(['/bin/lsscsi', '-is'], 30)
+        disks = ['scsi-' + l.split()[6] for l in out.split('\n') if 'LIO' in l and len(l.split()) > 6]
+    for d in disks:
+        lab = readlabel(d)
+        print(d, (lab or {}).get('name', '-'), (lab or {}).get('pool_guid', '-'), (lab or {}).get('txg', '-'), '=>', foreignreason(d, ctx, lab) or 'FREE')
+    print('pending imports:', pendingimports(ctx, list(ctx.imported().keys())))
