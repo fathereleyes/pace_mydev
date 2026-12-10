@@ -243,7 +243,7 @@ def zpooltoimport(*args):
    put(leaderip, 'pools/'+pool,myhost)
    res = subprocess.run(cmdline.split(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
    result = res.stdout.decode('utf-8')
-   if res.returncode != 0 and poolid != pool:
+   if res.returncode != 0 and poolid != pool and b'already exists' not in res.stderr:
     # QSD5.325 (QC test 656 step 5): ActPool/<pool> held an id that no disk carried any more, so this import failed every 9 s and the
     # pool was never taken over (its exported legs were then taken as spares by another pool).  Fall back to the pool NAME, but
     # only from the member directory (the disks etcd lists in this pool): a stale leg set elsewhere may carry the same name.
