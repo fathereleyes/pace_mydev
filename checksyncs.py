@@ -78,6 +78,16 @@ def reqorder(item):
   n *= 1000
  return n
 
+def userhere(username):
+ import pwd
+ try:
+  pwd.getpwnam(username)
+  return True
+ except KeyError:
+  return False
+ except Exception:
+  return True
+
 PASSWD_WAITUSER = 1800    # s a password request waits for its user to be made on the node (its add may still be queued)
 
 def passwdapplied(leaderip, username, clusterhash, reqstamp=''):
@@ -584,8 +594,9 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
         # follower kept (and after a fail over the cluster went back to) the old password
         if newhash not in ('_1','-1','','None') and len(newhash) > 3:
          put(myhostip,'usershash/'+opers[1],newhash)
-       cmdline='/TopStor/'+opers[0]+' '+opers[1]+' '+opers[2]
-       result=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
+       if userhere(opers[1]):         # not made here yet (add queued): nothing to change now, the request stays pending
+        cmdline='/TopStor/'+opers[0]+' '+opers[1]+' '+opers[2]
+        result=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
       except:
        print('in case of admin change, the reuslt is not that ok')
       # done only when this node holds the cluster's password record: a change that failed (the user was not made here
