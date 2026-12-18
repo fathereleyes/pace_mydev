@@ -78,10 +78,13 @@ def reqorder(item):
   n *= 1000
  return n
 
-def passwdapplied(leaderip, username, clusterhash):
+PASSWD_WAITUSER = 1800    # s a password request waits for its user to be made on the node (its add may still be queued)
+
+def passwdapplied(leaderip, username, clusterhash, reqstamp=''):
  """True when this node's user carries the cluster's password record (UnixChangePass writes 'TopStor'/'AdminStor' + the
- usershash it applied into the comment field), or when there is nothing to apply: no record, or the user was deleted.
- Compared for equality only, never printed."""
+ usershash it applied into the comment field), or when there is nothing to apply: no record (the user was deleted). A user that
+ is not on this node yet (its add is queued or running, usersinfo is written only at its end) is waited for PASSWD_WAITUSER s
+ after the request, then given up. Compared for equality only, never printed."""
  import pwd
  clusterhash = ''.join(str(clusterhash).split())
  if clusterhash in ('_1','-1','','None') or len(clusterhash) <= 3:
@@ -89,7 +92,10 @@ def passwdapplied(leaderip, username, clusterhash):
  try:
   gecos = ''.join(pwd.getpwnam(username).pw_gecos.split())
  except KeyError:
-  return str(get(leaderip,'usersinfo/'+username)[0]) in ('_1','-1','','None')
+  try:
+   return timestamp() - float(str(reqstamp).split('_')[-1]) > PASSWD_WAITUSER
+  except ValueError:
+   return True
  except Exception:
   return True
  return gecos in ('TopStor'+clusterhash, 'AdminStor'+clusterhash)
@@ -584,7 +590,7 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
        print('in case of admin change, the reuslt is not that ok')
       # done only when this node holds the cluster's password record: a change that failed (the user was not made here
       # yet) or applied an outdated record was marked done and the cluster went green with it lost (test 671 step 3)
-      if not passwdapplied(leaderip, opers[1], newhash):
+      if not passwdapplied(leaderip, opers[1], newhash, stamp):
        print('password of',opers[1],'not applied here yet, the request stays pending')
        flag = 0
       #cmdline='/TopStor/'+opers[0].split(':')[1]+' '+result+' '+opers[2] +' '+ opers[3]
