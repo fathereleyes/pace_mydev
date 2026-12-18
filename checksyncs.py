@@ -571,6 +571,11 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
         if 'Add' in opers[0]:
             if 'user' in sync:
                oneusersync('Add',opers[2],'pullavail') 
+               # done only when the user was made here (or is gone from the cluster): a failed useradd was marked done and
+               # the node stayed without the user while the sign turned green (test 671 step 3); it is retried on the next pass
+               if not userhere(opers[2]) and str(get(leaderip,'usersinfo/'+opers[2])[0]) not in ('_1','-1','','None'):
+                  print('user',opers[2],'not made here yet, the request stays pending')
+                  flag = 0
             else:
                onegroupsync('Add',opers[2],'pullavail') 
         elif 'Del' in opers[0]:

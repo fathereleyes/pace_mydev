@@ -142,7 +142,9 @@ def oneusersync(oper,usertosync,tosync='pullavail'):
         res=getnoport(leaderip,pport,'usersinfo', usertosync)
     else:
         res=get(leaderip,'usersinfo', usertosync)
-    if not res or res[0] == '_1':
+    # the record of THIS user only: the filter is a substring, so q072u1 also returned q072u10-15
+    res = [ x for x in res if isinstance(x, tuple) and x[0] == 'usersinfo/'+usertosync ]
+    if not res:
         return
     user=res[0]
     thread_add(user,syncip,tosync)
