@@ -334,6 +334,9 @@ def pendingimports(ctx, importedpools):
     names = [p for p, v in ctx.known().items() if ('ActPool' in v or 'poolnxt' in v) and p not in importedpools and 'pree' not in p]
     if not names:
         return out, names
+    seen, now = holdseen(), stamp()
+    if all(p in seen and now - seen[p] >= HOLDMAX for p in names):
+        return out, names       # each of them has held the spares for its whole time: the scan cannot change the decision any more
     gate = ScanGate('spare', names)
     if gate.skip():
         return out, names       # nothing changed since the last scans, which found none of them importable
@@ -349,24 +352,30 @@ def pendingimports(ctx, importedpools):
     return out, names
 
 
+def holdseen():
+    """{pool: time it was first seen pending}, {} when there is none or the file is broken"""
+    try:
+        with open(HOLDSTATE) as f:
+            return dict((str(p), float(t)) for p, t in json.load(f).items())
+    except Exception:
+        return {}
+
+
 def holdspares(pending, waiting):
     """True while a pending import should hold the spare selection; at most HOLDMAX seconds per pool.  The first time a pool was
     seen pending is kept in /root/sparehold.state while the pool stays waiting (known, imported nowhere) - 'zpool import' does not
     list every pool in every scan, so a pool that can never be imported must not restart its time - and dropped once it is
     imported (or no longer known)."""
-    try:
-        with open(HOLDSTATE) as f:
-            seen = json.load(f)
-    except Exception:
-        seen = {}
+    seen = holdseen()
     now = stamp()
     new = dict((p, seen[p]) for p in waiting if p in seen)
     for p in pending:
         new.setdefault(p, now)
     if new != seen:
         try:
-            with open(HOLDSTATE, 'w') as f:
+            with open(HOLDSTATE + '.%d' % os.getpid(), 'w') as f:
                 json.dump(new, f)
+            os.replace(HOLDSTATE + '.%d' % os.getpid(), HOLDSTATE)
             with open(LOG, 'a') as f:
                 for p in new:
                     if p not in seen:

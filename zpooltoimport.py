@@ -318,23 +318,29 @@ def zpooltoimport(*args):
  activepools = get(leaderip, 'ActPool','--prefix')
  # QSD5.337: 'zpool import' reads every disk.  With at most two ready nodes the next host of a pool in the registry does not depend
  # on the scan (it is the other node), so the scan only serves pools that are NOT in the registry; it is spaced out while nothing
- # changed and it found none (zfslabels.ScanGate).  A pool that leaves the registry or a disk that changes = scan in this round.
+ # changed and it found none that the rule below accepts (zfslabels.ScanGate; an old label set of a known pool, under another id,
+ # is listed for ever and never accepted).  A pool that leaves the registry, a new ActPool id, a node that comes or goes, or a disk
+ # that changes = scan in this round.
  registry = [str(v.get('name')) for v in pools]
- missing = [str(a[0]).replace('ActPool/','') for a in activepools if str(a[0]).replace('ActPool/','') not in registry]
- gate = ScanGate('import', missing)
- if len(readies) <= 2 and gate.skip():
+ missing = [str(a) for a in activepools if str(a[0]).replace('ActPool/','') not in registry]
+ gate = ScanGate('import', missing + ['ready '+str(r) for r in readies])
+ found = False
+ scanned = not (len(readies) <= 2 and gate.skip())
+ if not scanned:
     notactivepools = []
  else:
     notactivepools = getpoolstoimport()
-    gate.done(any(x['name'] not in registry for x in notactivepools))
  cpools = pools
  for notpo in notactivepools:
     notpname = notpo['name']
     notpid = notpo['guid'] 
     if (notpname in str(activepools) and (notpid in str(activepools) or len(readies) == 1)) or notpname not in str(activepools): 
-        cpools = cpools + [notpo] 
+        cpools = cpools + [notpo]
+        found = found or notpname not in registry
     #if len(readies) == 1:
     #    dels(leaderip, 'ActPool/'+notpname)
+ if scanned:
+    gate.done(found)
  
  for poolinfo in cpools:
     pool = poolinfo['name']
