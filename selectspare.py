@@ -14,6 +14,7 @@ from copy import deepcopy
 #from deltolocal import deltolocal as delstolocal
 #from poolall import getall as getall
 from allphysicalinfo import getall 
+import poollegs
 from zfslabels import Ctx, foreignreason, pendingimports, holdspares, LOG as LABELLOG
 from time import sleep
 from sendhost import sendhost
@@ -30,6 +31,18 @@ def dosync(*args):
  put(leaderip, *args)
  put(leaderip, args[0]+'/'+leader,args[1])
 
+def detachdead(pool, diskname):
+    # QSD5.336: only a leg that the live pool shows dead (or an offline stub), and only while a real healthy leg stays
+    tree, why = poollegs.live(pool)
+    leaf = None
+    if tree:
+        leaf, why = poollegs.maydetach(tree, diskname, poollegs.lio())
+    if not leaf:
+        poollegs.note(pool+' '+diskname, 'not detached: '+why)
+        return
+    rc, out, err = poollegs.run(['/sbin/zpool', 'detach', pool, leaf['guid']], 60)
+    poollegs.note(pool+' '+diskname, 'detached %s %s rc %s %s' % (leaf['state'], leaf['guid'], rc, err.strip()))
+
 def solvefaultyreplace(raid):
     global leader, leaderip, myhost, myhostip, etcdip
     replacedict = dict()
@@ -44,15 +57,13 @@ def solvefaultyreplace(raid):
     for replacegroup in replacedict:
         for disk in replacedict[replacegroup]:
             if 'OFF' in disk['status'] and 'dm-' in disk['name'] and off_disk == 1:
-                cmdline2=['/sbin/zpool', 'detach',raid['pool'], disk['name']]
-                forget=subprocess.run(cmdline2,stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                detachdead(raid['pool'], disk['name'])
                 flag = 1
                 break 
             if 'OFF' in disk['status'] and 'dm-' in disk['name']:
                 off_disk =1
             if 'UNAVA' in disk['status']:
-                cmdline2=['/sbin/zpool', 'detach',raid['pool'], disk['actualdisk']]
-                forget=subprocess.run(cmdline2,stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                detachdead(raid['pool'], disk['actualdisk'])
                 print('dddddddddd',disk)
                 flag = 1
                 break
@@ -408,83 +419,56 @@ def solvedegradedraid(raid,diskname):
  print('diskname', diskname)
  if 'replacing' in diskname:
     return
- hosts=get(etcdip, 'ready','--prefix')
- hosts=[host[0].split('/')[1] for host in hosts]
- raidhosts= set()
- defdisk = [] 
- disksample = []
- sparedisk = []
+ # QSD5.336 (QC test 674 step 6): every step is decided on the LIVE pool (poollegs.py), not on the registry's disk list, which may be
+ # older than the last action: only a dead leg of a node that is away gets a dm stub, and only while a real healthy leg stays.
+ # A leg that is not found, healthy, already stubbed, or of a ready node is left alone, and the reason is logged.
+ pool = raid['pool']
+ def ask(check, name, *args):
+    tree, why = poollegs.live(pool)
+    return check(tree, name, *args) if tree else (None, why)
  if 'stripe' in raid['name']:
-    #cmdline2=['/sbin/zpool', 'detach',raid['pool'], disk['actualdisk']]
-    cmdline2=['/sbin/zpool', 'detach',raid['pool'], diskname ]
-    forget=subprocess.run(cmdline2,stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    print('detaching the faulty disk',forget.stderr.decode())
+    leaf, why = ask(poollegs.maydetach, diskname, poollegs.lio())
+    if not leaf:
+        poollegs.note(pool+' '+diskname, 'not detached: '+why)
+        return
+    rc, out, err = poollegs.run(['/sbin/zpool', 'detach', pool, leaf['guid']], 60)
+    poollegs.note(pool+' '+diskname, 'detached the dead leg %s rc %s %s' % (leaf['guid'], rc, err.strip()))
     return
- defdisk.append(diskname)
- dmcmd=['zpool', 'status']
- dminuse = subprocess.run(dmcmd,stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().split()
- dmcmd=['zpool','import']
- dminuse = dminuse + subprocess.run(dmcmd,stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().split()
- dminuse = [ 'dm-'+x.split('dm-')[1].split(' ')[0] for x in dminuse  if 'dm-' in x ] + [ 'dm-1', 'dm-0' ]
- dmcmd = '/pace/lstdm.sh'
- dmstuplst = subprocess.run(dmcmd.split(),stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().split()
- dmstup = '0'
- for dm in dmstuplst:
-    if dm not in str(dminuse) or 'was /dev/'+dm in (dminuse):
-     dmstup = dm
- if dmstup == '0':
-    cmddm= ['/pace/mkdm.sh']
-    dmstup = subprocess.run(cmddm,stdout=subprocess.PIPE).stdout.decode().split('result_')[1]
- diskuid = diskname
- if 'scsi' in diskname:
-    # the node image of the container flavour has no zdb: then the guid of the faulty disk is not looked up and the
-    # disk is given to 'zpool replace' by its name (it is still listed by zpool status when it is FAULTED), instead of
-    # the whole selectspare run dying with FileNotFoundError every cycle
-    try:
-     cmdline2='/sbin/zdb -e -C '+raid['pool']
-     forget=subprocess.run(cmdline2.split(),stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-     if forget.returncode:
-      cmdline2='/sbin/zdb -C '+raid['pool']
-      forget=subprocess.run(cmdline2.split(),stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-     forget=forget.stdout.decode().replace(' ','').split('\n')
-    except FileNotFoundError:
-     forget=[]
-    faultdisk = [ x for x in forget if 'guid' in x or (diskname in x and 'path' in x) ]
-    eindex = 0 
-    for fa in faultdisk:
-     if diskname in fa:
-      eindex = faultdisk.index(fa)
-      break
-    print('faultdisk',faultdisk, diskname)
-    diskuid = diskname
-    if len(faultdisk) > 0:
-        diskuid = faultdisk[eindex-1].split(':')[1]
-    
-    
- cmdline2=['/sbin/zpool', 'replace','-f',raid['pool'], diskuid,'/dev/'+dmstup]
- forget=subprocess.run(cmdline2,stdout=subprocess.PIPE, stderr=subprocess.PIPE)
- sleep(2)
- cmdline2=['/sbin/zpool', 'offline',raid['pool'],'/dev/'+dmstup]
- forget2=subprocess.run(cmdline2,stdout=subprocess.PIPE, stderr=subprocess.PIPE)
- sleep(2)
- cmdline2=['/sbin/zpool', 'detach',raid['pool'],diskuid]
- forget2=subprocess.run(cmdline2,stdout=subprocess.PIPE, stderr=subprocess.PIPE)
- sleep(2)
-
+ ready = [str(x[0]).split('/')[1] for x in get(etcdip, 'ready/','--prefix') if str(x[0]).startswith('ready/')]
+ if myhost not in ready:
+    ready = []        # no (useful) answer of etcd
+ leaf, why = ask(poollegs.maystub, diskname, ready, poollegs.lio(), poollegs.loadhosts())
+ if not leaf:
+    poollegs.note(pool+' '+diskname, 'left as it is: '+why)
+    return
+ dmstup = poollegs.zerostub()
+ if not dmstup:
+    poollegs.note(pool+' '+diskname, 'left as it is: no dm stub for certain')
+    return
+ # zpool import in zerostub() takes seconds: the leg is checked again right before the replace, by its guid
+ leaf, why = ask(poollegs.maystub, leaf['guid'], ready, poollegs.lio(), poollegs.loadhosts())
+ if not leaf:
+    poollegs.note(pool+' '+diskname, 'left as it is: '+why)
+    return
+ diskuid = leaf['guid']
+ cmdline2=['/sbin/zpool', 'replace','-f',pool, diskuid,'/dev/'+dmstup]
+ rc, out, err = poollegs.run(cmdline2, 60)
+ poollegs.note(pool+' '+diskname, 'dead leg %s (%s) -> stub %s rc %s %s' % (diskuid, leaf['state'], dmstup, rc, err.strip()))
  with open('/root/dmproblem','w') as f:
     f.write('cmdline '+ " ".join(cmdline2)+'\n')
-    f.write('result: '+forget2.stdout.decode()+'\n')
-    f.write('result: '+forget2.stderr.decode()+'\n')
-    f.write('dmstuplst[0]: '+str(dmstuplst)+'\n')
- print('forgetting the dead disk result by internal dm stup',forget.stderr.decode())
- print('returncode',forget.returncode,dmstuplst)
- if forget.returncode == 0:
-    put(etcdip, dmstuplst[0][0],'inuse/'+dmstup)
- else:
-    if forget.returncode != 255:
-     dels(etcdip, dmstuplst[0][0], '--prefix')
-     #delstolocal(dmstuplst[0][0], '--prefix')
-     return  
+    f.write('rc: '+str(rc)+'\n')
+    f.write('result: '+out+err+'\n')
+ if rc != 0:
+    return
+ sleep(2)
+ poollegs.run(['/sbin/zpool', 'offline',pool,'/dev/'+dmstup], 60)
+ sleep(2)
+ # the replace detaches the dead leg by itself; only when it is still listed, dead, it is detached here
+ leaf, why = ask(poollegs.maydetach, diskuid, {})
+ if leaf:
+    rc, out, err = poollegs.run(['/sbin/zpool', 'detach',pool,diskuid], 60)
+    poollegs.note(pool+' '+diskuid, 'detached the dead leg rc %s %s' % (rc, err.strip()))
+ return
 
 def solvetheasks(needtoreplace):
     global leader, leaderip, myhost, myhostip, etcdip
@@ -516,6 +500,11 @@ def spare2(*args):
  
  initputzpool(leader, leaderip, myhost, myhostip)
  putzpool()
+ # QSD5.336: which node serves which leg, noted while the leg is there (a dead leg is stubbed only when its node is not ready)
+ try:
+    poollegs.keephosts([p for p, v in getall(leaderip)['pools'].items() if 'ree' not in p and str(v.get('host','')) == myhost])
+ except Exception as e:
+    print('keephosts', e)
  # QSD5.325 (QC test 656 step 5): no spare selection while a pool of the cluster is imported on no node but can be imported (a take
  # over or a stop is in progress): its legs are not in any imported pool yet and must not be taken as spares.  The take over
  # imports first.  A pool that stays importable but is never imported holds the spares for at most zfslabels.HOLDMAX seconds.
@@ -544,8 +533,7 @@ def spare2(*args):
       #if poolname in str(exception):
       # print('this pool should not be automatically healed ')
       # continue
-      dmcmd = 'zpool status '+poolname
-      chkstatus = subprocess.run(dmcmd.split(),stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode('utf-8')
+      chkstatus = poollegs.run(['/sbin/zpool', 'status', poolname])[1]
       if 'resilvering' in chkstatus:
        print('this pool is in resilvering status, we should wait till it completes the resilving')
        continue
@@ -590,8 +578,20 @@ def spare2(*args):
         #cmdline2= 'dd if=/dev/zero of=/dev/disk/by-id/'+adiskname+' count=100 bs=1M status=progress'
         #writing=subprocess.run(cmdline2.split(),stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode()
         #if rmdiskname in cpoolinfo:
-        print('will do:', poolname, raidname, rmdiskname, adiskname)
-        cmdline2=['/sbin/zpool', 'replace','-f',poolname, rmdiskname,adiskname]
+        # QSD5.336: the leg is looked up in the live pool (the request may be older than the last change of the pool); in a degraded
+        # vdev the new disk always takes the place of the dead leg or the stub, never of a healthy leg
+        tree, why = poollegs.live(poolname)
+        leaf = None
+        if tree:
+            leaf, why = poollegs.toreplace(tree, rmdiskname, poollegs.lio())
+        if why:
+            poollegs.note(poolname+' '+rmdiskname, ('replace by '+adiskname+': ' if leaf else 'not replaced by '+adiskname+': ')+why)
+        if not leaf:
+            dels(leaderip,'ask/needtoreplace',adiskname)
+            dels(leaderip,'needtoreplace',adiskname)
+            continue
+        print('will do:', poolname, raidname, rmdiskname, leaf['guid'], adiskname)
+        cmdline2=['/sbin/zpool', 'replace','-f',poolname, leaf['guid'],adiskname]
         print(cmdline2)
       forget=subprocess.run(cmdline2,stdout=subprocess.PIPE, stderr=subprocess.PIPE)
       print('forget',forget.returncode)

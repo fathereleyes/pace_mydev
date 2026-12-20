@@ -25,12 +25,13 @@ def json_unzip(j, insist=True):
 
     return j
 
-def collectConfig(leaderip, nodeName):
+def collectConfig(leaderip, nodeName, request=''):
+    # request: id of the download that asked (QSD5.336); the answer is stored under it, so that a late answer is never taken for a new one
     cmdline = '/TopStor/collectconfig.sh'.split()
     content = subprocess.run(cmdline,stdout=subprocess.PIPE, text=True).stdout
     print(content)
     zipped = json_zip(content)
-    put(leaderip, 'getconfig/'+nodeName, zipped)
+    put(leaderip, 'getconfig/'+(request+'/' if request else '')+nodeName, zipped)
 
 
 if __name__=='__main__':
@@ -38,4 +39,4 @@ if __name__=='__main__':
     nodeName = sys.argv[2]
     with open('/root/upateconfig','w') as f:
         f.write(leaderip+' '+nodeName)
-    collectConfig(leaderip, nodeName)
+    collectConfig(*sys.argv[1:4])

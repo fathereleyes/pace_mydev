@@ -102,6 +102,12 @@ def putzpool():
    zname = b[0]
    b.append(b[0])
    actualdisk=b[0]
+   # QSD5.336: an import may list a leg under another by-id name of the same disk (scsi-1LIO-ORG_sdf-<host>:<uuid>, scsi-S...,wwn-...) that
+   # lsscsi does not show: the healthy leg was reported without host and with size 0, which stopped the spare selection of its pool
+   if b[0].startswith(('scsi-','wwn-')) and not any(b[0] == 'scsi-'+lss.split()[6] for lss in lsscsi if len(lss.split()) > 6):
+    realdev=os.path.realpath('/dev/disk/by-id/'+b[0])
+    if any(realdev in lss.split() for lss in lsscsi):
+     b[0]=b[-1]=realdev.replace('/dev/','')
    if any(drive in str(b[0]) for drive in drives):
     for lss in lsscsi:
      if any('/dev/'+b[0] in lss for drive in drives):
