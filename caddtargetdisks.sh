@@ -81,7 +81,8 @@ for ddisk in  "${disks[@]}"; do
 	echo targetcli backstores/block create ${ddisk}-${myhost} /dev/$ddisk
 	# QSD5.337: a backstore that is there and enabled is not created again (targetcli only answered that it exists: 0.4 s of CPU per
 	# disk in every round of diskreflooper)
-	if ! grep -qsx 1 /sys/kernel/config/target/core/*/${ddisk}-${myhost}/enable; then
+	# nor one whose device does not exist (a dm stub that lsblk lists by a name with no /dev entry: targetcli always refused it)
+	if [ -b /dev/$ddisk ] && ! grep -qsx 1 /sys/kernel/config/target/core/*/${ddisk}-${myhost}/enable; then
 		targetcli backstores/block create name=${ddisk}-${myhost} dev=/dev/$ddisk wwn=`diskserial $ddisk`
 	fi
 	setproduct ${ddisk}-${myhost}
@@ -151,9 +152,12 @@ for ddisk in "${disks[@]}"; do
  echo $currentdisks | grep $devdisk-$myhost &>/dev/null
  if [ $? -ne 0 ]; then
   pdisk=$idisk
+  # QSD5.337: only for a device that exists (no name, or two names found, was always refused by targetcli, in every round)
+  if [ -b "/dev/disk/by-id/$pdisk" ]; then
   targetcli backstores/block create name=${devdisk}-${myhost} dev=/dev/disk/by-id/$pdisk wwn=`diskserial $devdisk`
   setproduct ${devdisk}-${myhost}
   flag=1
+  fi
  else
   echo $devdisk-$myhost is already created in the backstores/block 
  fi
@@ -167,7 +171,7 @@ then
 	flag=0
 fi
 
-targetcli /iscsi/iqn.2016-03.com.${myhost}:t1 set global auto_add_mapped_luns=true
+# QSD5.337: auto_add_mapped_luns=true was set here a second time; it is already set above and nothing changed it since
 
 tpgs1=`echo "$currentdisks" | grep iqn | grep TPG | grep :t1`
 #tpgs1=(`targetcli ls /iscsi | grep iqn | grep TPG | grep ':t1'`)
@@ -194,6 +198,8 @@ for node in "${nodes[@]}"; do
 			echo iqn$iqn already has a map for $devdisk-$myhost
 		else
 			echo iqn$iqn is not mapped to  $devdisk
+			# QSD5.337: a LUN only for a backstore that exists (targetcli refused the others, in every round)
+			ls -d /sys/kernel/config/target/core/*/${devdisk}-${myhost} >/dev/null 2>&1 && \
    			targetcli iscsi/iqn${iqn}/tpg1/luns/ create /backstores/block/${devdisk}-${myhost}  
 		fi
 	done
