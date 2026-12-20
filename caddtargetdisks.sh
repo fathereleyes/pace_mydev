@@ -142,7 +142,11 @@ then
 	currentdisks=$(echo "$initialt" | awk '/iscsi/{flag=1} flag; /loopback/{flag=0}')
 	flag=0
 fi
-targetcli /iscsi/iqn.2016-03.com.${myhost}:t1 set global auto_add_mapped_luns=true
+# QSD5.338: auto_add_mapped_luns (a targetcli preference that only acts on the creates below) is set to true right before the
+# first create of the round and back to false at its end, instead of true and false in every round (0.4 s of CPU per targetcli
+# start, every 5 s); a round without a create leaves LIO and the preference as they were.
+autoluns=0
+autolunson() { [ $autoluns -eq 1 ] && return; targetcli /iscsi/iqn.2016-03.com.${myhost}:t1 set global auto_add_mapped_luns=true; autoluns=1; }
 i=0;
 # check if there is a new disk to create it as devdisk-myhsot in the backstore block
 diskids=$(ls /dev/disk/by-id/)
@@ -154,6 +158,7 @@ for ddisk in "${disks[@]}"; do
   pdisk=$idisk
   # QSD5.337: only for a device that exists (no name, or two names found, was always refused by targetcli, in every round)
   if [ -b "/dev/disk/by-id/$pdisk" ]; then
+  autolunson
   targetcli backstores/block create name=${devdisk}-${myhost} dev=/dev/disk/by-id/$pdisk wwn=`diskserial $devdisk`
   setproduct ${devdisk}-${myhost}
   flag=1
@@ -185,6 +190,7 @@ for node in "${nodes[@]}"; do
  		echo "$currentdisks" |  awk -v iqn="iqn$iqn" '$0 ~ iqn {flag=1} flag; /o- portals/{flag=0}'  | grep redhat:$node >/dev/null
 		if [ $? -ne 0 ];
 		then
+  			autolunson
   			targetcli iscsi/iqn${iqn}/tpg1/acls/ create iqn.1994-05.com.redhat:$node
 		 	echo An tpg1/acl is create for the node $node
 		else
@@ -199,7 +205,7 @@ for node in "${nodes[@]}"; do
 		else
 			echo iqn$iqn is not mapped to  $devdisk
 			# QSD5.337: a LUN only for a backstore that exists (targetcli refused the others, in every round)
-			ls -d /sys/kernel/config/target/core/*/${devdisk}-${myhost} >/dev/null 2>&1 && \
+			ls -d /sys/kernel/config/target/core/*/${devdisk}-${myhost} >/dev/null 2>&1 && autolunson && \
    			targetcli iscsi/iqn${iqn}/tpg1/luns/ create /backstores/block/${devdisk}-${myhost}  
 		fi
 	done
@@ -207,7 +213,7 @@ for node in "${nodes[@]}"; do
 done
 #######check if one of the hosts is new and was not mapped before
 #echo hi8 >> /root/targetadd
-targetcli /iscsi/iqn.2016-03.com.${myhost}:t1 set global auto_add_mapped_luns=false
+[ $autoluns -eq 1 ] && targetcli /iscsi/iqn.2016-03.com.${myhost}:t1 set global auto_add_mapped_luns=false
 
 #echo hi9 >> /root/targetadd
 #targetcli saveconfig
