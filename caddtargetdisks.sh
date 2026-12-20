@@ -79,7 +79,11 @@ for ddisk in  "${disks[@]}"; do
 	ln -s /dev/$ddisk /dev/disk/by-id/$scsidisk 2> /dev/null
 	echo scsidisk=$scsidisk, ordinary=$ordinary
 	echo targetcli backstores/block create ${ddisk}-${myhost} /dev/$ddisk
-	targetcli backstores/block create name=${ddisk}-${myhost} dev=/dev/$ddisk wwn=`diskserial $ddisk`
+	# QSD5.337: a backstore that is there and enabled is not created again (targetcli only answered that it exists: 0.4 s of CPU per
+	# disk in every round of diskreflooper)
+	if ! grep -qsx 1 /sys/kernel/config/target/core/*/${ddisk}-${myhost}/enable; then
+		targetcli backstores/block create name=${ddisk}-${myhost} dev=/dev/$ddisk wwn=`diskserial $ddisk`
+	fi
 	setproduct ${ddisk}-${myhost}
 	if [ $? -ne 0 ];
 	then
