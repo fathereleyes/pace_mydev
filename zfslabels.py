@@ -5,12 +5,15 @@
 # "is part of exported pool" refusal, so that pool was destroyed.  These helpers read the ZFS label on the disk and say whether the
 # disk belongs to a pool that the cluster knows (ActPool/, poolnxt/, pools/ in etcd) or that 'zpool import' lists, and whether a
 # pool of the cluster is waiting to be imported (spare selection waits for that import).
-import os, subprocess, json
+import os, subprocess, json, struct, hashlib, mmap
 from time import time as stamp
 
 LOG = '/root/foreigndisks.log'
 STATE = '/root/foreigndisks.state'
 HOLDSTATE = '/root/sparehold.state'
+SCANSTATE = '/root/importscan.%s.state'
+SCANQUIET = 600      # seconds without any change (disks, their state, missing pools) before the 'zpool import' scans are spaced out
+SCANEVERY = 60       # and then one scan in so many seconds
 HOLDMAX = 600        # seconds a pending import holds the spare selection at most (a pool that can never be imported must not stop it for ever)
 
 
@@ -36,12 +39,75 @@ def devpaths(disk):
     return [base + '1', base]
 
 
-def readlabel(disk):
+LABELREAD = 131072      # first half of label 0: 16 KB of padding and boot header, then the 112 KB of the label's name/value list
+NVOFF = 16384
+MAGIC = 0x0210da7ab10c7a11
+
+
+def parselabel(buf):
+    """the name/value list of label 0 as {'name','pool_guid','guid','state','txg'} (strings), None unless it is complete and its
+    SHA-256 (the one ZFS itself checks) is right.  None means 'ask blkid and zdb', never 'no label'."""
+    try:
+        if len(buf) < LABELREAD:
+            return None
+        phys = bytes(buf[NVOFF:LABELREAD])
+        e = '<' if phys[-40:-32] == struct.pack('<Q', MAGIC) else '>'
+        if struct.unpack(e + 'Q', phys[-40:-32])[0] != MAGIC:
+            return None
+        digest = hashlib.sha256(phys[:-32] + struct.pack(e + '4Q', NVOFF, 0, 0, 0)).digest()
+        if struct.unpack('>4Q', digest) != struct.unpack(e + '4Q', phys[-32:]):
+            return None
+        if phys[0] != 1:        # 1 = XDR
+            return None
+        lab, pos = {}, 12
+        while True:
+            size = struct.unpack('>i', phys[pos:pos + 4])[0]
+            if size == 0:
+                break
+            if size < 20 or pos + size > len(phys) - 40:
+                return None
+            n = struct.unpack('>i', phys[pos + 8:pos + 12])[0]
+            key = phys[pos + 12:pos + 12 + n].decode('utf-8')
+            at = pos + 12 + (n + 3) // 4 * 4
+            kind, count = struct.unpack('>2i', phys[at:at + 8])
+            if key in ('name', 'pool_guid', 'guid', 'state', 'txg') and count == 1:
+                if kind == 8:
+                    lab[key] = str(struct.unpack('>Q', phys[at + 8:at + 16])[0])
+                elif kind == 9:
+                    n = struct.unpack('>i', phys[at + 8:at + 12])[0]
+                    lab[key] = phys[at + 12:at + 12 + n].decode('utf-8')
+            pos += size
+        return lab if all(lab.get(k) for k in ('name', 'pool_guid', 'guid', 'state', 'txg')) else None
+    except Exception:
+        return None
+
+
+def quicklabel(dev):
+    """label 0 of the device with ONE read of 128 KB past the page cache (no read-ahead), None when it is not readable or not valid"""
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+        with os.fdopen(fd, 'rb', buffering=0) as f:
+            buf = mmap.mmap(-1, LABELREAD)      # page aligned, as O_DIRECT wants it
+            if f.readinto(buf) != LABELREAD:
+                return None
+        return parselabel(buf)
+    except Exception:
+        return None
+
+
+def readlabel(disk, quick=False):
     """{'name','pool_guid','guid','state','txg','dev'} of the ZFS label on the disk, None when it carries no ZFS label.
-    blkid -p (no cache) gives name and guids; state and txg are read later by fillstate() (zdb -l) when needed."""
+    blkid -p (no cache) gives name and guids; state and txg are read later by fillstate() (zdb -l) when needed.
+    quick=True (the registry loops, QSD5.337): label 0 is read from the disk by one small read, every time (nothing is cached);
+    blkid and zdb are asked only when it is not valid.  zdb -l reads 5.5 MB per disk, on every run of every loop.  The check right
+    before a disk is used (selectspare.py) does not set it."""
     for dev in devpaths(disk):
         if not os.path.exists(dev):
             continue
+        lab = quicklabel(dev) if quick else None
+        if lab:
+            lab['dev'] = dev
+            return lab
         rc, out, err = _run(['/usr/sbin/blkid', '-p', '-o', 'export', dev], 20)
         kv = dict(l.split('=', 1) for l in out.split('\n') if '=' in l)
         if kv.get('TYPE') != 'zfs_member':
@@ -195,6 +261,71 @@ def lognew(found):
         pass
 
 
+def diskprint():
+    """every SCSI disk of this node with its identity, size and state (running, blocked, transport-offline, ...), from sysfs"""
+    out = []
+    base = '/sys/class/scsi_disk'
+    for d in sorted(os.listdir(base)):
+        row = [d]
+        for f in ('device/wwid', 'device/state'):
+            try:
+                with open(os.path.join(base, d, f)) as h:
+                    row.append(h.read().strip())
+            except OSError:
+                row.append('-')
+        try:
+            for blk in sorted(os.listdir(os.path.join(base, d, 'device/block'))):
+                with open('/sys/class/block/' + blk + '/size') as h:
+                    row.append(blk + ' ' + h.read().strip())
+        except OSError:
+            pass
+        out.append(row)
+    return out
+
+
+class ScanGate:
+    """says whether a 'zpool import' scan may be left out (QSD5.337: the loops read every disk for it every few seconds, for ever
+    when a pool is gone for good).  A scan is left out only when for SCANQUIET seconds nothing changed (the disks, their state, the
+    pools that are known but not imported, the boot) and the last scan found nothing to import; even then one runs every SCANEVERY
+    seconds.  Any change, a scan that found something, a scan without an answer, or a missing or broken state file = scan now."""
+    def __init__(self, user, missing, disks=None):
+        self.path = SCANSTATE % user
+        try:
+            with open('/proc/sys/kernel/random/boot_id') as f:
+                boot = f.read().strip()
+            self.key = hashlib.sha256(json.dumps([boot, sorted(missing), (disks or diskprint)()]).encode()).hexdigest()
+        except Exception:
+            self.key = ''
+
+    def _state(self):
+        try:
+            with open(self.path) as f:
+                s = json.load(f)
+            return {'key': str(s['key']), 'since': float(s['since']), 'last': float(s['last'])}
+        except Exception:
+            return None
+
+    def skip(self, now=None):
+        now = stamp() if now is None else now
+        s = self._state()
+        if not s or not self.key or s['key'] != self.key:
+            return False
+        return now - s['since'] >= SCANQUIET and 0 <= now - s['last'] < SCANEVERY
+
+    def done(self, found, now=None):
+        """after a scan; found = it listed something to import, or gave no answer (then the quiet time starts again)"""
+        now = stamp() if now is None else now
+        s = self._state()
+        since = s['since'] if s and s['key'] == self.key and not found and s['since'] <= now else now
+        tmp = '%s.%d' % (self.path, os.getpid())
+        try:
+            with open(tmp, 'w') as f:
+                json.dump({'key': self.key, 'since': since, 'last': now}, f)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+
 def pendingimports(ctx, importedpools):
     """(pending, waiting): waiting = the pools the cluster knows (ActPool/ or poolnxt/) that no node reports as imported;
     pending = {pool: reason} of those that 'zpool import' here lists with a state that can be imported (ONLINE/DEGRADED): a take
@@ -203,13 +334,18 @@ def pendingimports(ctx, importedpools):
     names = [p for p, v in ctx.known().items() if ('ActPool' in v or 'poolnxt' in v) and p not in importedpools and 'pree' not in p]
     if not names:
         return out, names
+    gate = ScanGate('spare', names)
+    if gate.skip():
+        return out, names       # nothing changed since the last scans, which found none of them importable
     sc = ctx.scan()
     if sc is None:
+        gate.done(True)
         return dict((p, 'zpool import gave no answer') for p in names), names
     for p in names:
         ids = [pid for pn, pid, st in sc if pn == p and st in ('ONLINE', 'DEGRADED')]
         if ids:
             out[p] = 'not imported on any node, importable here (id ' + ','.join(ids) + ', ActPool ' + ctx.known()[p].get('ActPool', '-') + ', poolnxt ' + ctx.known()[p].get('poolnxt', '-') + ')'
+    gate.done(bool(out))
     return out, names
 
 

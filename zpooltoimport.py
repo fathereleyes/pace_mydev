@@ -7,6 +7,7 @@ from etcdgetpy import etcdget as get
 from etcddel import etcddel as dels
 from poolstoimport import getpoolstoimport, initgetpoolstoimport
 from allphysicalinfo import getall 
+from zfslabels import ScanGate
 from time import time as stamp
 from time import sleep
 from ast import literal_eval as mtuple
@@ -315,7 +316,17 @@ def zpooltoimport(*args):
  
  #pools = [poolinfo[0].split('/')[1]+'_'+poolinfo[1] for poolinfo in pools ]
  activepools = get(leaderip, 'ActPool','--prefix')
- notactivepools = getpoolstoimport()
+ # QSD5.337: 'zpool import' reads every disk.  With at most two ready nodes the next host of a pool in the registry does not depend
+ # on the scan (it is the other node), so the scan only serves pools that are NOT in the registry; it is spaced out while nothing
+ # changed and it found none (zfslabels.ScanGate).  A pool that leaves the registry or a disk that changes = scan in this round.
+ registry = [str(v.get('name')) for v in pools]
+ missing = [str(a[0]).replace('ActPool/','') for a in activepools if str(a[0]).replace('ActPool/','') not in registry]
+ gate = ScanGate('import', missing)
+ if len(readies) <= 2 and gate.skip():
+    notactivepools = []
+ else:
+    notactivepools = getpoolstoimport()
+    gate.done(any(x['name'] not in registry for x in notactivepools))
  cpools = pools
  for notpo in notactivepools:
     notpname = notpo['name']

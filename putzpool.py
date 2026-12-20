@@ -382,7 +382,7 @@ def putzpool():
    
    if z[6] in str(zpool):
     continue
-   zlab = readlabel(devname)
+   zlab = readlabel(devname, quick=True)
    why = foreignreason(devname, labelctx, zlab)
    # a former leg of a pool imported here is free, but only to heal that pool (selectspare.py reads 'zfslabel')
    ddict['zfslabel'] = staleleg(zlab, labelctx)
