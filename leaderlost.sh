@@ -39,3 +39,7 @@ docker exec etcdclient /TopStor/logmsg.py Partst02 warning system $losthost
 /pace/etcdput.py $leaderip sync/leader/Add_${myhost}_$myip/request/$myhost leader_$stamp
 #/pace/etcddel.py $leaderip toimport/$myhost 
 docker exec etcdclient /TopStor/etcdput.py etcd refreshdisown/$myhost yes
+# QSD5.340 (test 677 QX-078 step 2): the cluster log is read from the leader's own file.  Rows that reached this node only as
+# log/ keys (copied while it was a member) are merged into it, in the background, after the take over (the import and the
+# cluster address do not wait for it; at most 300 s, low priority, its output in /root/logmerge.log).
+( sleep 20; timeout 300 nice -n 10 /TopStor/logmerge.py merge $leaderip ) >>/root/logmerge.log 2>&1 </dev/null &

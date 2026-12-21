@@ -643,6 +643,7 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
    if done[1] not in str(otherdones) and done[1] not in deleted :
     dels(myhostip, 'sync', done[1])
     deleted.add(done[1])
+  logprune(myhostip)
   print('hihihihi-----------------------------------------')
   print(set(get(myhostip,'sync','UsrChange')+['hi'])-set(get(leaderip,'sync','UsrChange')))
   print('hihihihi-----------------------------------------')
@@ -680,6 +681,7 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
    if toprunedic[prune][0] > totalactives or ( len(isinreadis) > 0 and toprunedic[prune][0] > totalreadis):
     if 'initial' not in prune:
         dels(leaderip,'sync',prune) 
+  logprune(leaderip)
   replirevs = get(leaderip,'replirev','--prefix')
   print(replirevs)
   for replirev in replirevs:
@@ -689,10 +691,38 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
  return     
 
      
+def logjob(*args):
+    # QSD5.340 (test 677): a log merge or prune runs on its own (low priority, at most 300 s, output in /root/logmerge.log);
+    # the caller never waits for it
+    try:
+        with open('/root/logmerge.log','a') as out:
+            subprocess.Popen(['timeout','300','nice','-n','10','/TopStor/logmerge.py']+list(args), stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+    except Exception as e:
+        print('log job not started', args, e)
+
+def logprune(etcdip, every=3600):
+    # QSD5.340: the log/ keys and sync/log requests grew without end (one key set per row); once an hour each node drops the
+    # ones older than 7 days from its own etcd (logmerge.py prune)
+    mark = '/root/logprune.stamp'
+    try:
+        if os.path.exists(mark) and timestamp() - os.path.getmtime(mark) < every:
+            return
+        with open(mark,'w') as f:
+            f.write(str(int(timestamp()))+'\n')
+    except Exception:
+        return
+    logjob('prune', etcdip)
+
 def restetcd(leader,leaderip, myhost,myhostip):
     print('restetcd is',leader,leaderip,myhost,myhostip)
     if myhost == leader:
         return
+    # QSD5.340 (test 677 QX-078 steps 4-5): a node that comes back or joins missed the rows written while it was away (the
+    # sync/log requests of a lost node are pruned).  It merges the leader's log/ rows into its own file (once each, oldest
+    # first) and copies the missing log/ keys into its own etcd, so it has the whole log when it leads later.  In the
+    # background: the node's start does not wait for it.
+    logjob('merge', leaderip, myhostip)
     for sync in wholeetcd :
         if sync == 'Partnr':
             synckeys(leaderip, myhostip, 'Partner', 'Partner')
