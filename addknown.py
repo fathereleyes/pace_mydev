@@ -12,6 +12,8 @@ from etcdgetlocalpy import etcdget as getlocal
 from etcdput import etcdput as put 
 from etcdputlocal import etcdput as putlocal 
 
+NOVALUE = ('_1', '-1', '', 'None')
+
 def dosync(leader,*args):
   put(*args)
   put(args[0]+'/'+leader,args[1])
@@ -32,9 +34,11 @@ def addknown(leader,myhost):
    dosync(leader,'sync/known/Add_'+posname+'_'+pos[1]+'/request','known_'+'known_'+stampit)
    aliast = getlocal(pos[1],'alias/'+posname)[0]
    #print('pos',pos[1],posname,str(aliast))
-   put('alias/'+posname,str(aliast))
-   #print('############')
-   dosync(leader,'sync/alias/Add_'+posname+'_'+str(aliast).replace('_',':::').replace('/',':::')+'/request','alias_'+stampit)
+   # QSD5.341 (test 678 step 2): '_1'/-1/empty = the node has no alias: nothing is stored (never the text '_1')
+   if str(aliast).strip() not in NOVALUE:
+    put('alias/'+posname,str(aliast))
+    #print('############')
+    dosync(leader,'sync/alias/Add_'+posname+'_'+str(aliast).replace('_',':::').replace('/',':::')+'/request','alias_'+stampit)
  allow=get('allowedPartners')
  if 'notallowed' in str(allow):
   return 
@@ -78,8 +82,9 @@ def addknown(leader,myhost):
    put('nextlead/er',x[0].replace('possible','')+'/'+x[1])
    dosync(leader,'sync/nextlead/Add_er_'+x[0].replace('possible','')+'::'+x[1]+'/request','nextlead_'+stampit)
    aliast = getlocal(x[1],'alias/'+x[0].replace('possible',''))[0]
-   put('alias/'+x[0].replace('possible',''),str(aliast))
-   dosync(leader,'sync/alias/Add_'+x[0].replace('possible','')+'_'+x[1].replace('_',':::').replace('/',':::')+'/request','alias_'+stampit)
+   if str(aliast).strip() not in NOVALUE:     # QSD5.341: no alias = no key; the request carries the alias (it carried the IP)
+    put('alias/'+x[0].replace('possible',''),str(aliast))
+    dosync(leader,'sync/alias/Add_'+x[0].replace('possible','')+'_'+str(aliast).replace('_',':::').replace('/',':::')+'/request','alias_'+stampit)
    cmdline=['/sbin/rabbitmqctl','add_user','rabb_'+x[0].replace('possible',''),'YousefNadody']
    result=subprocess.run(cmdline,stdout=subprocess.PIPE)
    cmdline=['/sbin/rabbitmqctl','set_permissions','-p','/','rabb_'+x[0].replace('possible',''),'.*','.*','.*']

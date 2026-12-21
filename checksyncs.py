@@ -308,7 +308,8 @@ def replisyncrequest(replirev, leader,leaderip,myhost, myhostip):
        put(myhostip,sync,opers[2].replace(':::','_').replace('::','/'))
       else:
        print('oper', opers, sync)
-       put(myhostip,sync+'/'+opers[1].replace(':::','_').replace('::','/'),opers[2].replace(':::','_').replace('::','/'))
+       if not sentinelvalue(sync, opers):
+        put(myhostip,sync+'/'+opers[1].replace(':::','_').replace('::','/'),opers[2].replace(':::','_').replace('::','/'))
      else:
       print(sync,opers)
       if 'ready' not in sync:
@@ -485,7 +486,8 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
        put(myhostip,sync,opers[2].replace(':::','_').replace('::','/'))
       else:
        print('oper', opers, sync)
-       put(myhostip,sync+'/'+opers[1].replace(':::','_').replace('::','/'),opers[2].replace(':::','_').replace('::','/'))
+       if not sentinelvalue(sync, opers):
+        put(myhostip,sync+'/'+opers[1].replace(':::','_').replace('::','/'),opers[2].replace(':::','_').replace('::','/'))
      else:
       print(sync,opers)
       if 'ready' not in sync:
@@ -644,6 +646,7 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
     dels(myhostip, 'sync', done[1])
     deleted.add(done[1])
   logprune(myhostip)
+  sentinelclean(myhostip)
   print('hihihihi-----------------------------------------')
   print(set(get(myhostip,'sync','UsrChange')+['hi'])-set(get(leaderip,'sync','UsrChange')))
   print('hihihihi-----------------------------------------')
@@ -682,6 +685,7 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
     if 'initial' not in prune:
         dels(leaderip,'sync',prune) 
   logprune(leaderip)
+  sentinelclean(leaderip)
   replirevs = get(leaderip,'replirev','--prefix')
   print(replirevs)
   for replirev in replirevs:
@@ -691,6 +695,43 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
  return     
 
      
+NOVALUE = ('_1', '-1', '', 'None')
+
+def sentinelvalue(sync, opers):
+    # QSD5.341 (test 678 QX-079 step 2): an Add request that carries etcd's "not found" answer (alias/<host> = '_1', filed by
+    # the old node start for a node with no alias) is not applied: a missing value is no key, never the text '_1'
+    try:
+        return sync == 'alias' and str(opers[2]).replace(':::','_').replace('::','/').strip() in NOVALUE
+    except Exception:
+        return False
+
+def sentinelclean(etcdip, every=300):
+    # QSD5.341 (test 678 QX-079 step 2): every node repairs its OWN etcd (the leader's, or a member's local one) at most every
+    # 'every' seconds:
+    #  - alias/<host> = '_1' / '-1' / '' (stored by the old node start and replayed by its sync request) = no alias: removed; the
+    #    readers (Hostsconfig, fapi, the UI) show the host name for a missing alias as before;
+    #  - usersigroup/<group> whose value starts with '_1/' (UnixChangeUser built it from the "not found" answer for a group
+    #    with no record, e.g. Everyone, with the user name in the wrong field): removed; no product code creates such a record
+    #    and the leader never had it.
+    mark = '/root/sentinelclean.stamp'
+    try:
+        if os.path.exists(mark) and timestamp() - os.path.getmtime(mark) < every:
+            return
+        with open(mark,'w') as f:
+            f.write(str(int(timestamp()))+'\n')
+    except Exception:
+        return
+    try:
+        for prefix, bad in (('alias/', lambda v: v.strip() in NOVALUE), ('usersigroup/', lambda v: v.startswith('_1/') or v.strip() in NOVALUE)):
+            for item in get(etcdip, prefix, '--prefix'):
+                if not isinstance(item, tuple) or len(item) < 2 or not str(item[0]).startswith(prefix):
+                    continue
+                if bad(str(item[1])):
+                    print('sentinelclean: removing', item[0], 'from', etcdip)
+                    dels(etcdip, item[0], "'"+item[0]+"'")     # exactly this key (the filter is the quoted key name)
+    except Exception as e:
+        print('sentinelclean failed', e)
+
 def logjob(*args):
     # QSD5.340 (test 677): a log merge or prune runs on its own (low priority, at most 300 s, output in /root/logmerge.log);
     # the caller never waits for it
