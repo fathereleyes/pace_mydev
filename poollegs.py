@@ -299,6 +299,81 @@ def toreplace(tree, diskname, disks, real=os.path.realpath):
     return leaf, ''
 
 
+# QSD5.340 (QC test 677 step 5): a pool imported while a node was away lists that node's legs by the path ZFS saw last, often its
+# node-local '/dev/sdX1' ("was /dev/sdk1").  When the node returns its disks come back here under OTHER sdX names (over iSCSI),
+# and that sdX may be a leg of another pool: ZFS opens the recorded path, finds a foreign label and keeps the leg UNAVAIL for ever.
+# The returned disk is not free either (its label names a member of the imported pool), and QSD5.336 does not stub a leg whose
+# node is not known.  So the leg is found again by its ZFS label (pool guid + vdev guid), never by the path, and re-attached.
+
+def imported():
+    """{name: pool guid} of the pools imported here, None when zpool gave no answer"""
+    rc, out, err = run([ZPOOL, 'list', '-H', '-o', 'name,guid'])
+    if rc != 0:
+        return None
+    return dict(w for w in (l.split() for l in out.split('\n')) if len(w) == 2 and w[1].isdigit())
+
+
+def inuse(trees, disks, real=os.path.realpath):
+    """sdX of the cluster disks that a leg (not dead) of a pool imported here holds now, by its path or its scsi id"""
+    res = set()
+    for tree in trees:
+        for top in tree['tops']:
+            for leaf in leaves(top):
+                if leaf['state'] in DEAD:
+                    continue
+                dev = devof(leaf['name'], real)
+                if dev:
+                    res.add(dev)
+                res.update(sd for sd, (sid, host) in disks.items() if sid in leaf['name'])
+    return res
+
+
+def labels(disks, skip=(), read=None):
+    """{'sdX': label} of the cluster disks seen here that no leg holds (label 0, one small read; None = no valid ZFS label)"""
+    if read is None:
+        from zfslabels import readlabel
+        read = lambda sd: readlabel(sd, quick=True)
+    return dict((sd, read(sd)) for sd in sorted(disks) if sd not in skip)
+
+
+def mayreattach(tree, pguid, diskname, disks, readlabels, used, real=os.path.realpath):
+    """({'leaf','dev','id','host','how'}, '') when the dead leg's own disk is back here: exactly one disk that no leg holds carries
+    the label of this pool (pool guid) and of this leg (vdev guid).  how = 'online' when the leg's recorded path leads to that disk,
+    'replace' when it leads elsewhere (the leg is then replaced by its own disk, named by its by-id name).  (None, reason) else."""
+    why = busy(tree)
+    if why:
+        return None, why
+    if not str(pguid).isdigit():
+        return None, 'the pool guid is not known'
+    hit = find(tree, diskname, disks, real)
+    if not hit:
+        return None, 'no leg of the pool has this name now'
+    top, slot, leaf = hit
+    if isstub(leaf):
+        return None, 'the leg is a dm stub'
+    if leaf['state'] not in DEAD:
+        return None, 'the leg is ' + leaf['state']
+    if slot is not leaf:
+        return None, 'the leg is being replaced'
+    if not top['group']:
+        return None, 'single disk, no redundancy'
+    if not enough(top, leaf['guid']):
+        return None, 'no real healthy leg would be left'
+    labs = readlabels() if callable(readlabels) else readlabels
+    own = sorted(sd for sd, lab in labs.items() if lab and sd in disks and str(lab.get('pool_guid')) == str(pguid)
+                 and str(lab.get('guid')) == leaf['guid'])
+    if not own:
+        return None, 'no disk here carries the label of the leg'
+    if len(own) > 1:
+        return None, 'the label of the leg is on %d disks: %s' % (len(own), ','.join(own))
+    dev = own[0]
+    if dev in used:
+        return None, 'its disk ' + dev + ' is held by a leg of an imported pool'
+    recorded = set(devof(p, real) for p in (leaf['name'], leaf['was'])) - {''}
+    return {'leaf': leaf, 'dev': dev, 'id': disks[dev][0], 'host': disks[dev][1],
+            'how': 'online' if dev in recorded else 'replace'}, ''
+
+
 def zerostub(mkdm='/pace/mkdm.sh'):
     """'dm-N' of a dm 'zero' device that no pool lists (made when there is none), '' when there is none for certain"""
     used = ''
@@ -332,3 +407,8 @@ if __name__ == '__main__':
         for leaf in leaves(top):
             ok, why = maystub(tree, leaf['guid'], sys.argv[2:], disks, known)
             print(top['name'], leaf['guid'], leaf['name'], leaf['state'], 'host=' + (hostof(leaf, disks, known) or '?'), 'stub:', 'YES' if ok else 'no, ' + why)
+            if leaf['state'] in DEAD:
+                trees = [t for t in (live(p)[0] for p in (imported() or {})) if t]
+                used = inuse(trees, disks)
+                back, why = mayreattach(tree, (imported() or {}).get(sys.argv[1], ''), leaf['guid'], disks, lambda: labels(disks, used), used)
+                print('   re-attach:', '%s by %s (%s, host %s)' % (back['how'], back['id'], back['dev'], back['host']) if back else 'no, ' + why)

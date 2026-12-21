@@ -412,6 +412,46 @@ def solvestriperaids(striperaids,freedisks,allraids):
   usedfree.append(ret)
  return
  
+def reattach(pool, diskname):
+ """QSD5.340 (QC test 677 step 5): the dead leg's own disk is back (its node returned) but ZFS still looks for it under the stale
+ path of the import (a node-local /dev/sdX1, now another disk): the leg is found by its ZFS label (poollegs.mayreattach) and
+ re-attached - 'zpool online' when its path is right, else 'zpool replace' of the leg's guid by its own disk (by-id name); it
+ resilvers from the healthy legs.  Only a dead leg with a real healthy leg left, only the one disk that carries this pool's and
+ this leg's label and that no leg holds.  True = handled here (the stub of QSD5.336 is then not considered)."""
+ def check():
+    pools = poollegs.imported()
+    if not pools or pool not in pools:
+        return None, 'the pool is not imported here (or zpool gave no answer)'
+    trees = dict((p, poollegs.live(p)) for p in pools)
+    if not trees[pool][0]:
+        return None, trees[pool][1]
+    if any(not t for t, w in trees.values()):
+        return None, 'a pool imported here cannot be read now'
+    disks = poollegs.lio()
+    used = poollegs.inuse([t for t, w in trees.values()], disks)
+    return poollegs.mayreattach(trees[pool][0], pools[pool], diskname, disks, lambda: poollegs.labels(disks, used), used)
+ back, why = check()
+ if not back:
+    poollegs.note(pool+' '+diskname+' back', 'not re-attached: '+why)
+    return False
+ guid = back['leaf']['guid']
+ if back['how'] == 'online':
+    rc, out, err = poollegs.run(['/sbin/zpool', 'online', pool, guid], 60)
+    poollegs.note(pool+' '+diskname+' back', 'its disk %s (%s, host %s) is back: zpool online %s rc %s %s' % (back['id'], back['dev'], back['host'], guid, rc, err.strip()))
+    sleep(3)
+    back, why = check()
+    if not back or back['leaf']['guid'] != guid:
+        return True
+ else:
+    back, why = check()        # again right before the replace (the label reads take a moment)
+    if not back or back['leaf']['guid'] != guid:
+        poollegs.note(pool+' '+diskname+' back', 'not re-attached: '+(why or 'the leg changed'))
+        return True
+ cmdline2 = ['/sbin/zpool', 'replace', '-f', pool, guid, 'scsi-'+back['id']]
+ rc, out, err = poollegs.run(cmdline2, 120)
+ poollegs.note(pool+' '+diskname+' back', 'its disk %s (%s, host %s) is back: dead leg %s (%s, was %s) replaced by it rc %s %s' % (back['id'], back['dev'], back['host'], guid, back['leaf']['state'], back['leaf']['was'] or back['leaf']['name'], rc, err.strip()))
+ return True
+
 def solvedegradedraid(raid,diskname):
  global leader, leaderip, myhost, myhostip, etcdip
  if 'dm-' in str(diskname):
@@ -433,6 +473,8 @@ def solvedegradedraid(raid,diskname):
         return
     rc, out, err = poollegs.run(['/sbin/zpool', 'detach', pool, leaf['guid']], 60)
     poollegs.note(pool+' '+diskname, 'detached the dead leg %s rc %s %s' % (leaf['guid'], rc, err.strip()))
+    return
+ if reattach(pool, diskname):
     return
  ready = [str(x[0]).split('/')[1] for x in get(etcdip, 'ready/','--prefix') if str(x[0]).startswith('ready/')]
  if myhost not in ready:
