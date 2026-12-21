@@ -6,6 +6,7 @@ from etcdput import etcdput as put
 from etcddel import etcddel as dels 
 from time import time as stamp
 from ast import literal_eval as mtuple
+from deletedpool import tombstoned
 #from zpooltoimport import zpooltoimport as importables
 
   
@@ -80,6 +81,9 @@ def selectimport(*args):
         #print("DEBUG selectimport: str(poolnxt): ", str(poolnxt))
         #print("DEBUG selectimport: poolnxt value:", poolnxt)
 
+        # QSD5.339 (QC test 676): no next host for a pool that is being (or was) destroyed (deletedpool/<pool>, DGdestroyPool)
+        if tombstoned(leaderip, pool):
+            continue
         if 'dhcp' in str(poolnxt) or nhost == '_1' or chost == nhost:
             minhost = ('',float('inf'))
             #print("DEBUG selectimport: initial minhost: ", minhost)

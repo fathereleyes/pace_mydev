@@ -8,6 +8,7 @@ from etcddel import etcddel as dels
 from poolstoimport import getpoolstoimport, initgetpoolstoimport
 from allphysicalinfo import getall 
 from zfslabels import ScanGate
+from deletedpool import tombstoned
 from time import time as stamp
 from time import sleep
 from ast import literal_eval as mtuple
@@ -102,12 +103,18 @@ def importlog(pool, text, once=False):
   pass
 
 
-def scanids(pool):
- # ids (and states) of the pools named <pool> that 'zpool import' lists here
+def scanids(pool, poolid=None):
+ # ids (and states) of the pools named <pool> (or with the id <poolid>) that 'zpool import' lists here; None when the scan
+ # itself did not run or failed (then nothing is known)
  try:
-  out = subprocess.run(['timeout','90','/sbin/zpool','import'],stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout.decode('utf-8','replace')
+  res = subprocess.run(['timeout','90','/sbin/zpool','import'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
  except Exception:
-  return []
+  return None
+ out = res.stdout.decode('utf-8','replace')
+ err = res.stderr.decode('utf-8','replace')
+ # rc 1 with "no pools available to import" is a normal, empty answer; anything else without output is not an answer
+ if res.returncode != 0 and out.strip() == '' and 'no pools available' not in err:
+  return None
  ids, name, pid = [], '', ''
  for line in out.split('\n'):
   w = line.split()
@@ -115,15 +122,85 @@ def scanids(pool):
    name = w[1]
   elif len(w) >= 2 and w[0] == 'id:':
    pid = w[1]
-  elif len(w) >= 2 and w[0] == 'state:' and name == pool:
+  elif len(w) >= 2 and w[0] == 'state:' and (name == pool or (poolid and pid == poolid)):
    ids.append(pid+'('+w[1]+')')
  return ids
+
+
+GIVEUP_SECONDS = 300          # a pool that no disk of a complete, ready cluster carries is given up after this long
+GIVEUP_STATE = '/root/zpooltoimport.giveup'
+
+def giveupclock(pool, cond):
+ # seconds for which <cond> has been true for <pool> without a break (kept in GIVEUP_STATE, the import runs every 9 s as a new
+ # process); cond False clears the pool's clock
+ now = stamp()
+ clocks = {}
+ try:
+  with open(GIVEUP_STATE) as f:
+   for line in f:
+    w = line.split()
+    if len(w) == 2:
+     clocks[w[0]] = float(w[1])
+ except (OSError, ValueError):
+  clocks = {}
+ changed = False
+ if cond and pool not in clocks:
+  clocks[pool] = now
+  changed = True
+ elif not cond and pool in clocks:
+  del clocks[pool]
+  changed = True
+ if changed:
+  try:
+   with open(GIVEUP_STATE,'w') as f:
+    f.write(''.join(p+' '+str(t)+'\n' for p, t in clocks.items()))
+  except OSError:
+   pass
+ return (now - clocks[pool]) if cond else 0
+
+
+def clusterready():
+ # True when every node this cluster knows (ipaddr/<host>, ActivePartners/<host>) is ready: then every disk of the cluster is
+ # visible from here.  A node that is down or still coming back = False (its disks may hold the pool: a take over must wait)
+ try:
+  names = set()
+  for prefix in ('ipaddr', 'ActivePartners'):
+   for k in get(leaderip, prefix, '--prefix'):
+    if isinstance(k, (list, tuple)) and '/' in str(k[0]):
+     names.add(str(k[0]).split('/')[1])
+  ready = set(str(k[0]).split('/')[1] for k in get(leaderip, 'ready', '--prefix') if isinstance(k, (list, tuple)) and '/' in str(k[0]))
+ except Exception:
+  return False
+ return len(names) > 0 and names <= ready
+
+
+def giveup(pool, why):
+ # the import of <pool> stops for good: its assignment (poolnxt), its id (ActPool) and its pools/ marker go, on the leader and,
+ # through the sync requests, on every node (the forms checksyncs.py applies: Del_<prefix>_<pool>)
+ importlog(pool, 'import given up: '+why)
+ stampit = str(stamp())
+ dels(leaderip, 'poolnxt', pool)
+ dels(leaderip, 'sync/poolnxt', pool)
+ dosync('poolnxt_', 'sync/poolnxt/Del_poolnxt_'+pool+'/request', 'poolnxt_'+stampit)
+ dels(leaderip, 'ActPool', pool)
+ dels(leaderip, 'sync/ActPool', pool)
+ dosync('actpool_', 'sync/ActPool/Del_ActPool_'+pool+'/request', 'actpool_'+stampit)
+ if str(get(leaderip, 'pools/'+pool)[0]) != '_1':
+  dels(leaderip, 'pools/', pool)
+ dels(leaderip, 'sync/pools', pool)
+ dosync('pools_', 'sync/pools/Del_pools_'+pool+'/request', 'pools_'+stampit)
+ giveupclock(pool, False)
 
 
 def refreshactpool(mypools, poouids):
  # QSD5.325: ActPool/<pool> must be the id of the pool as it is on its disks: the take over imports by that id.  For a pool imported
  # here (and online, no reguid pending) a different stored id is replaced by the real one (and synced).  Test 656 found
  # ActPool/<pool> = an id that no disk carried, so the pool could not be taken over.
+ # QSD5.339 (QC test 676): only a WRONG stored id is corrected.  An absent ActPool/<pool> is not created here: DGdestroyPool deletes
+ # it, and while the destroy ran the pool was still imported here, so this put the destroyed pool's id back and the import loop
+ # tried to import it for ever.  Nothing is done while this node runs a pool destroy or for a pool that was destroyed on purpose.
+ if mypools and str(get(leaderip,'requests/DGdestroypool/'+myhost)[0]) != '_1':
+  return
  for v in mypools:
   pool = v.get('name','')
   if 'pdhcp' not in pool or pool in str(poouids) or not poolishere(pool) or not poolonline(pool):
@@ -135,7 +212,7 @@ def refreshactpool(mypools, poouids):
   if not guid.isdigit():
    continue
   act = str(get(leaderip,'ActPool/'+pool)[0])
-  if act == guid or 'not reachable' in act:
+  if act == guid or 'not reachable' in act or act in ('_1', '') or tombstoned(leaderip, pool, guid):
    continue
   put(leaderip,'ActPool/'+pool,guid)
   dels(leaderip,'sync/ActPool', pool)
@@ -193,7 +270,7 @@ def zpooltoimport(*args):
     # Ours is decided by the pool itself (owner property / imported here), not by the pools list of etcd: right after a
     # take over that list still names the old host for a few seconds, the marker was dropped in that window and the pool kept
     # its old id for ever (seen in QC test 14, QSD5.304: the returning node imported its stale leg and the data was lost).
-    if not poolishere(pool):
+    if not poolishere(pool) or tombstoned(leaderip, pool):
         dels(etcdip, 'poouids/'+pool)      # the pool is not ours any more (taken over elsewhere or deleted): nothing to retry here
         continue
     if poolonline(pool):
@@ -228,8 +305,15 @@ def zpooltoimport(*args):
     dels(leaderip, 'poolnxt', pool)
     dels(leaderip, 'pools', pool)
     continue
-   print('pool to be imported now', pool)
    poolid = get(leaderip,'ActPool/'+pool)[0]
+   if 'not reachable' in str(poolid):
+    continue
+   # QSD5.339 (QC test 676): a pool destroyed on purpose (deletedpool/<pool>, written by DGdestroyPool) is never imported; its
+   # assignment, id and pools/ marker go at once (they were written back by the loops while the destroy ran).
+   if tombstoned(leaderip, pool, poolid):
+    giveup(pool, 'the pool was destroyed (deletedpool/'+pool+')')
+    continue
+   print('pool to be imported now', pool)
    if poolid == '_1':
     poolid = pool
    # Import only from the disks that are members of this pool (etcd), so a stale leg that kept the pool's name but was
@@ -240,8 +324,9 @@ def zpooltoimport(*args):
     cmdline= '/usr/sbin/zpool import -d '+impdir+' '+poolid
    # poolnxt/<pool> is the only trigger of this import: it is deleted only after the import worked (below).  It used to be deleted here,
    # before the import, so one failed first try (the disk session of the survivor was not up yet after a take over) orphaned the pool for ever.
+   # QSD5.339: pools/<pool> (read as "this pool exists, owned by <host>": info/summary, selectimport) is written only after the
+   # import worked (below); it was written before every try and deleted after every failed one, so it came and went every 9 s.
    print(cmdline)
-   put(leaderip, 'pools/'+pool,myhost)
    res = subprocess.run(cmdline.split(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
    result = res.stdout.decode('utf-8')
    if res.returncode != 0 and poolid != pool and b'already exists' not in res.stderr:
@@ -254,12 +339,14 @@ def zpooltoimport(*args):
      res = subprocess.run(cmdline.split(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
      importlog(pool, 'import by ActPool id '+poolid+' failed ('+why+'); by name from the member dir: rc='+str(res.returncode)+' '+res.stderr.decode('utf-8','replace').strip())
     else:
-     importlog(pool, 'import by ActPool id '+poolid+' failed ('+why+'); no member dir, not imported by name; zpool import lists '+pool+' as '+','.join(scanids(pool)), once=True)
+     importlog(pool, 'import by ActPool id '+poolid+' failed ('+why+'); no member dir, not imported by name; zpool import lists '+pool+' as '+','.join(scanids(pool) or []), once=True)
    sleep(1)
    cmdline= '/usr/sbin/zpool status  '
    result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
    print('result',result)
    if pool in result and poolonline(pool):
+    giveupclock(pool, False)
+    put(leaderip, 'pools/'+pool,myhost)
     dels(leaderip, 'poolnxt', pool )      # imported: the assignment is done
     # The pool is imported by its id (ActPool/<pool>), and a new id is given right after the import, so the next import
     # (by the id every node knows) finds only the devices that took part in THIS import: a disk that was away meanwhile
@@ -305,8 +392,20 @@ def zpooltoimport(*args):
     #cmdline= 'systemctl restart zfs-zed  '
     #result = subprocess.run(cmdline.split(),stdout=subprocess.PIPE).stdout.decode('utf-8')
    else:
-    dels(leaderip, 'pools/',pool)         # not imported (yet): poolnxt stays, the next round (9 s) tries again
-        
+    # not imported (yet): poolnxt stays, the next round (9 s) tries again; a pools/ marker of the former owner goes (as before)
+    if str(get(leaderip, 'pools/'+pool)[0]) != '_1':
+     dels(leaderip, 'pools/',pool)
+    # QSD5.339: a pool that no disk carries is given up after GIVEUP_SECONDS: no member disk in etcd, 'zpool import' lists neither
+    # its name nor its id, and every node of the cluster is ready (so every disk is visible).  A pool whose owner is down or still
+    # coming back, an exported pool, an old label set of the pool: none of these is given up (they are listed, or a node is missing).
+    nodisk = (not impdir) and clusterready()
+    if nodisk:
+     listed = scanids(pool, poolid if poolid != pool else None)
+     nodisk = listed is not None and len(listed) == 0
+    waited = giveupclock(pool, nodisk)
+    if nodisk and waited >= GIVEUP_SECONDS:
+     giveup(pool, 'no disk carries it (no member disk, not listed by zpool import, every node ready) for '+str(int(waited))+' s')
+
     
  if myhost != leader:
   return
@@ -334,7 +433,11 @@ def zpooltoimport(*args):
  for notpo in notactivepools:
     notpname = notpo['name']
     notpid = notpo['guid'] 
-    if (notpname in str(activepools) and (notpid in str(activepools) or len(readies) == 1)) or notpname not in str(activepools): 
+    if (notpname in str(activepools) and (notpid in str(activepools) or len(readies) == 1)) or notpname not in str(activepools):
+        # QSD5.339: a label set of a pool that was destroyed on purpose (its name or its id, deletedpool/<pool>) is never adopted
+        # (QC test 676: with its ActPool gone the old set of a deleted pool was imported, reguid'ed and healed with free disks)
+        if tombstoned(leaderip, notpname, notpid):
+            continue
         cpools = cpools + [notpo]
         found = found or notpname not in registry
     #if len(readies) == 1:
@@ -353,7 +456,11 @@ def zpooltoimport(*args):
         # exact comparison: "poolnxt in str(nxthost)" was True for an EMPTY stored value ('' is a substring of every
         # string), so a pool whose poolnxt had been emptied was never assigned to a node again and never imported
         if poolnxt == nxthost:
-            continue 
+            continue
+        # QSD5.339: no next host for a pool that is being (or was) destroyed: the registry lists it until the destroy is over, and the
+        # assignment written in that window made the import loop try to import the destroyed pool for ever
+        if tombstoned(leaderip, pool, poolinfo.get('guid','')):
+            continue
         print('adding')
         #dels(leaderip,'poolnxt/'+pool)
         put(leaderip,'poolnxt/'+pool,nxthost)
