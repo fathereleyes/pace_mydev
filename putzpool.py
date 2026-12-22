@@ -229,6 +229,9 @@ def putzpool():
      raidlist.append(rdict)
      lraids.append(rdict)
      disknotfound=1
+    # QSD5.343: a lost leg is missing from the moment ZFS reports it, not only when its dm- stub is in place (counted above)
+    if 'dm-' not in str(b) and b[1] in ('UNAVAIL','FAULTED','REMOVED') and rdict['name'].startswith(('mirror','raidz')):
+     rdict['missingdisks'][0] += 1
     for lss in lsscsi:
      z=lss.split()
      if (z[6] in b[0] and len(z[6]) > 3 and 'OFF' not in b[1]) or (z[3].split('-')[0] in str(internalls)):

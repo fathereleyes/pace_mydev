@@ -2,7 +2,7 @@
 from logqueue import queuethis
 from etcdgetpy import etcdget as get
 from ast import literal_eval as mtuple
-from raidrank import getraidrank
+from raidrank import getraidrank, balancerank
 import subprocess, copy
 from levelthis import levelthis
 import sys
@@ -134,6 +134,7 @@ def getall(leadip, alldsks='0'):
     raidsdict[raidname] = theraid.copy()
     if raidname != 'free' and len(raidsdict[raidname].get('disklist', [])) > 0:
      raidsdict[raidname] = getraidrank(raidsdict[raidname],raidsdict[raidname]['disklist'][0],raidsdict[raidname]['disklist'][0])
+     raidsdict[raidname]['raidrank'] = (balancerank(raidsdict[raidname]), raidsdict[raidname]['raidrank'][1])
     theraid.pop('disklist',None)
     raidsdict[raidname]['disks'] = raiddisks
     raidsdict[raidname]['name'] = raidname 

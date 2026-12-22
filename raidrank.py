@@ -50,6 +50,19 @@ def getraidrank(raid, removedisk, adddisk):
  raid['raidrank'] = (balance, sizerank)
  return raid 
 
+# QSD5.343: the pool card (topstorweb PoolCard.jsx) reads raidrank[0] < 0 as "not balanced".  getraidrank gives a score to compare
+# disk choices (smaller is better, never negative), so allphysicalinfo.py puts this value in its place for the API:
+# 0 = the same number of working legs on each of at least two nodes, -1 = not balanced
+def balancerank(raid):
+ # one-disk cache/log/spare groups hold no copy of the data: they do not make a pool unbalanced
+ if raid['name'].startswith(('cache','log','spare')):
+  return 0
+ hosts = [disk['host'] for disk in raid['disklist'] if 'F' not in disk['changeop']]
+ counts = set(hosts.count(host) for host in hosts)
+ if '_1' in hosts or 'UNAVAIL' in hosts or len(set(hosts)) < 2 or len(counts) != 1:
+  return -1
+ return 0 if len(raid['disklist']) % len(set(hosts)) == 0 else -1
+
   
  
  
