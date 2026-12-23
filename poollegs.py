@@ -141,6 +141,13 @@ def devof(path, real=os.path.realpath):
     return m.group(1) if m else ''
 
 
+def wholename(path):
+    """the disk of a leg's partition path: /dev/disk/by-id/scsi-<id>-part1 -> /dev/disk/by-id/scsi-<id>, /dev/sdq1 -> /dev/sdq.
+    'zpool online' of a whole-disk leg takes this name only: with autoexpand=on (every pool of the product) it opens the name it
+    was given to look for new space, so a vdev guid ends with 'no such device in pool' before the kernel is asked (QSD5.343)"""
+    return re.sub(r'^(/dev/disk/.*)-part1$|^(/dev/sd[a-z]+)1$', lambda m: m.group(1) or m.group(2), path)
+
+
 def names(leaf, disks, real=os.path.realpath):
     """every name the registry may use for this leg: its guid, its by-id / sdX / dm-N name, and 'scsi-<id>' of the sdX it is now"""
     res = {leaf['guid']}
@@ -369,9 +376,9 @@ def mayreattach(tree, pguid, diskname, disks, readlabels, used, real=os.path.rea
     dev = own[0]
     if dev in used:
         return None, 'its disk ' + dev + ' is held by a leg of an imported pool'
-    recorded = set(devof(p, real) for p in (leaf['name'], leaf['was'])) - {''}
+    recorded = [p for p in (leaf['name'], leaf['was']) if devof(p, real) == dev]
     return {'leaf': leaf, 'dev': dev, 'id': disks[dev][0], 'host': disks[dev][1],
-            'how': 'online' if dev in recorded else 'replace'}, ''
+            'how': 'online' if recorded else 'replace', 'path': wholename(recorded[0]) if recorded else ''}, ''
 
 
 def zerostub(mkdm='/pace/mkdm.sh'):

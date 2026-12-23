@@ -415,7 +415,7 @@ def solvestriperaids(striperaids,freedisks,allraids):
 def reattach(pool, diskname):
  """QSD5.340 (QC test 677 step 5): the dead leg's own disk is back (its node returned) but ZFS still looks for it under the stale
  path of the import (a node-local /dev/sdX1, now another disk): the leg is found by its ZFS label (poollegs.mayreattach) and
- re-attached - 'zpool online' when its path is right, else 'zpool replace' of the leg's guid by its own disk (by-id name); it
+ re-attached - 'zpool online' of its disk name when its path is right, else 'zpool replace' of the leg's guid by its own disk (by-id name); it
  resilvers from the healthy legs.  Only a dead leg with a real healthy leg left, only the one disk that carries this pool's and
  this leg's label and that no leg holds.  True = handled here (the stub of QSD5.336 is then not considered)."""
  def check():
@@ -436,8 +436,12 @@ def reattach(pool, diskname):
     return False
  guid = back['leaf']['guid']
  if back['how'] == 'online':
-    rc, out, err = poollegs.run(['/sbin/zpool', 'online', pool, guid], 60)
-    poollegs.note(pool+' '+diskname+' back', 'its disk %s (%s, host %s) is back: zpool online %s rc %s %s' % (back['id'], back['dev'], back['host'], guid, rc, err.strip()))
+    # by the disk's name (poollegs.wholename); the guid is right for a leg that is a plain partition (not a whole disk)
+    for name in (back['path'], guid):
+        rc, out, err = poollegs.run(['/sbin/zpool', 'online', pool, name], 60)
+        poollegs.note(pool+' '+diskname+' back', 'its disk %s (%s, host %s) is back: zpool online %s rc %s %s' % (back['id'], back['dev'], back['host'], name, rc, err.strip()))
+        if rc == 0:
+            break
     sleep(3)
     back, why = check()
     if not back or back['leaf']['guid'] != guid:
