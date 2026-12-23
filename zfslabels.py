@@ -39,6 +39,50 @@ def devpaths(disk):
     return [base + '1', base]
 
 
+LINKWAIT = 60           # seconds between two udev requests for the same disk
+
+
+def partlink(disk, real=os.path.realpath, trigger=None, now=None):
+    """'' when /dev/disk/by-id/<disk>-part1 is a partition of the disk itself (or there is none), else why the disk must not be used.
+    QSD5.344: after a restart of a node its LUNs can show other disks than before under the same sdX here.  udev renews the link of
+    the disk, not the one of its partition, so scsi-<A>-part1 led to disk B: the label of B was read as the label of A, and ZFS, which
+    opens a disk given by its by-id name through this link, would have written to B.  udev is asked to look at the disk and its
+    partitions again (at most once in LINKWAIT seconds per disk); while the link stays wrong the disk is not used."""
+    part = devpaths(disk)[0]
+    if not part.startswith('/dev/disk/by-id/'):
+        return ''
+
+    def crossed():
+        d, p = real(part[:-len('-part1')]), real(part)
+        return (d, p) if d.startswith('/dev/sd') and p.startswith('/dev/sd') and p.rstrip('0123456789') != d else None
+    bad = crossed()
+    if not bad:
+        return ''
+    now = stamp() if now is None else now
+    mark = '/run/partlink-' + os.path.basename(part)
+    try:
+        wait = 0 <= now - os.path.getmtime(mark) < LINKWAIT
+    except OSError:
+        wait = False
+    if not wait:
+        try:
+            with open(mark, 'w'):
+                pass
+        except OSError:
+            pass
+        names = [os.path.basename(x) for d in bad for x in (d.rstrip('0123456789'), d.rstrip('0123456789') + '[0-9]*')]
+        (trigger or (lambda n: _run(['/usr/bin/udevadm', 'trigger', '--action=change', '--subsystem-match=block', '--settle'] + ['--sysname-match=' + x for x in n], 20)))(names)
+        after = crossed()
+        try:
+            with open(LOG, 'a') as f:
+                f.write('%d partition link of %s led to %s, the disk is %s: udev asked, %s\n' % (now, os.path.basename(part), bad[1], bad[0], 'still wrong' if after else 'right now'))
+        except OSError:
+            pass
+        if not after:
+            return ''
+    return 'its partition link leads to another disk (' + bad[1] + ', the disk is ' + bad[0] + ')'
+
+
 LABELREAD = 131072      # first half of label 0: 16 KB of padding and boot header, then the 112 KB of the label's name/value list
 NVOFF = 16384
 MAGIC = 0x0210da7ab10c7a11
@@ -101,6 +145,7 @@ def readlabel(disk, quick=False):
     quick=True (the registry loops, QSD5.337): label 0 is read from the disk by one small read, every time (nothing is cached);
     blkid and zdb are asked only when it is not valid.  zdb -l reads 5.5 MB per disk, on every run of every loop.  The check right
     before a disk is used (selectspare.py) does not set it."""
+    partlink(disk)
     for dev in devpaths(disk):
         if not os.path.exists(dev):
             continue
@@ -212,6 +257,9 @@ def foreignreason(disk, ctx, lab='unread', target=None):
     DESTROYED pool, or a stale former leg of a pool imported here (same pool guid, its vdev guid no longer in the pool) - for that
     pool only when `target` is given.  Not free: a member of a pool imported here, a label of a pool the cluster knows (etcd), or a
     label of a pool that 'zpool import' lists."""
+    why = partlink(disk)
+    if why:
+        return why
     if lab == 'unread':
         lab = readlabel(disk)
     if not lab:

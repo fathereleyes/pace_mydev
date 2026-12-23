@@ -15,7 +15,7 @@ from copy import deepcopy
 #from poolall import getall as getall
 from allphysicalinfo import getall 
 import poollegs
-from zfslabels import Ctx, foreignreason, pendingimports, holdspares, LOG as LABELLOG
+from zfslabels import Ctx, foreignreason, partlink, pendingimports, holdspares, LOG as LABELLOG
 from time import sleep
 from sendhost import sendhost
 from time import time as stamp
@@ -451,6 +451,10 @@ def reattach(pool, diskname):
     if not back or back['leaf']['guid'] != guid:
         poollegs.note(pool+' '+diskname+' back', 'not re-attached: '+(why or 'the leg changed'))
         return True
+ why = partlink('scsi-'+back['id'])
+ if why:
+    poollegs.note(pool+' '+diskname+' back', 'not re-attached: '+why)
+    return True
  cmdline2 = ['/sbin/zpool', 'replace', '-f', pool, guid, 'scsi-'+back['id']]
  rc, out, err = poollegs.run(cmdline2, 120)
  poollegs.note(pool+' '+diskname+' back', 'its disk %s (%s, host %s) is back: dead leg %s (%s, was %s) replaced by it rc %s %s' % (back['id'], back['dev'], back['host'], guid, back['leaf']['state'], back['leaf']['was'] or back['leaf']['name'], rc, err.strip()))
