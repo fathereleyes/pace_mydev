@@ -197,7 +197,11 @@ def hostlost(host, hostip):
                 result=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
                 dels(etcd,'ready/',host)
                 dels(etcd, 'running/', host)
-                dels(etcd, 'host', host)
+                # QSD5.344: exactly the lost host's own keys.  etcddel matches the value too: with 'host' as the prefix the
+                # report of this node (hosts/<me>/current, its disk list names the lost host) was deleted as well, and
+                # the pool page was empty until the next report
+                for key in ('hosts/'+host+'/current', 'hostipsubnet/'+host):
+                    dels(etcd, key, "'"+key+"'")
                 dels(etcd, 'known/',host)
                 dels(etcd, 'vol',host)
                 dels(etcd, 'sync/hostdown',host)
