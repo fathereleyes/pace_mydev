@@ -110,6 +110,27 @@ def passwdapplied(leaderip, username, clusterhash, reqstamp=''):
   return True
  return gecos in ('TopStor'+clusterhash, 'AdminStor'+clusterhash)
 
+def delkeys(etcdip, keys):
+ # QSD5.344: deletes exactly these keys, 100 per call, over etcd's own HTTP interface.  etcddel.py reads the whole sync/ prefix
+ # and starts one etcdctl per key; it is used for the keys of a call that got no good answer
+ import http.client, json
+ from base64 import b64encode
+ for i in range(0, len(keys), 100):
+  part = keys[i:i+100]
+  try:
+   conn = http.client.HTTPConnection(etcdip, 2379, timeout=10)
+   try:
+    conn.request('POST', '/v3/kv/txn', json.dumps({'success': [ {'requestDeleteRange': {'key': b64encode(k.encode()).decode()}} for k in part ]}))
+    res = conn.getresponse()
+    if res.status != 200 or not json.loads(res.read().decode()).get('succeeded'):
+     raise ValueError('etcd answered '+str(res.status))
+   finally:
+    conn.close()
+  except Exception as e:
+   print('delkeys: one by one,', e)
+   for k in part:
+    dels(etcdip, k, "'"+k+"'")
+
 def insync(leaderip, leader):
     print('checking in sync -------------------')
     isinsync = 1 
@@ -119,23 +140,17 @@ def insync(leaderip, leader):
         if 'dhcp' in str(result):
             isinsync = 0 
     if isinsync == 1:
-        allsyncs=get(leaderip,'sync','--prefix')
-        allsyncs=[x for x in allsyncs if 'initial' not in x[0] ]
-        for sync in allsyncs:
-            # sync/cversion requests are no longer handled here; scripts that still post them must not block insync
-            syncgroup = [ x for x in allsyncs if sync[1] in x[1] and 'cversion' not in x[0] ]
-            initrequest = [ x for x in syncgroup if 'request/dhcp' not in x[0] ]
-            if len(syncgroup) > 0 and len(initrequest) == 0 :
-                print('to delete', sync,'syncgroup',len(syncgroup),'initrequest',len(initrequest))
-                dels(leaderip,'sync',sync[1])
-                print('some syncs not to initialize or remove')
-                isinsync = 0
-                break
-            if len(syncgroup) > 0:
-                print('syncgroup:',syncgroup)
-                print("some nodes didn't sync completely")
-                isinsync = 0 
-                break
+        # sync/cversion requests are no longer handled here; scripts that still post them must not block insync
+        # QSD5.344: a request that is still there is not finished (the loop above removes it when every node has its mark).
+        # Marks whose request is gone are left-overs: all of them go in this pass.  It was one per round, and each one
+        # turned the sign to 'no' for that round.
+        # Log requests count like the others: a row that is not on every node yet is lost with the leader.
+        allsyncs = [ x for x in get(leaderip,'sync','--prefix') if 'initial' not in x[0] and 'cversion' not in x[0] ]
+        pending = set( x[1] for x in allsyncs if 'request/dhcp' not in x[0] )
+        delkeys(leaderip, [ x[0] for x in allsyncs if x[1] not in pending ])
+        if pending:
+            print("some nodes didn't sync completely:", len(pending), 'requests')
+            isinsync = 0
     if isinsync:
         print('the cluster is in sync')
         put(leaderip,'isinsync', 'yes')
@@ -673,6 +688,7 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
     if 'request' in prune[0]:
         toprunedic[prune[1]][0] += 1
         toprunedic[prune[1]].append(prune[0])
+  finished = []
   for prune in toprunedic:
    isinreadis = [ x for x in readisonly if x in str(toprunedic[prune][1:]) ]
    if prune.split('_')[0] in forReceivers:
@@ -683,7 +699,8 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
     totalreadis = readis
    if toprunedic[prune][0] > totalactives or ( len(isinreadis) > 0 and toprunedic[prune][0] > totalreadis):
     if 'initial' not in prune:
-        dels(leaderip,'sync',prune) 
+        finished += toprunedic[prune][1:]
+  delkeys(leaderip, finished)
   logprune(leaderip)
   sentinelclean(leaderip)
   replirevs = get(leaderip,'replirev','--prefix')
