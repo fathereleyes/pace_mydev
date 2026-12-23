@@ -90,11 +90,15 @@ def userhere(username):
 
 PASSWD_WAITUSER = 1800    # s a password request waits for its user to be made on the node (its add may still be queued)
 
-def passwdapplied(leaderip, username, clusterhash, reqstamp=''):
+NOUNIX = ('admin',)       # has no unix account on the nodes by design: his password is the record in etcd and nothing else
+
+def passwdapplied(etcdip, username, clusterhash, reqstamp=''):
  """True when this node's user carries the cluster's password record (UnixChangePass writes 'TopStor'/'AdminStor' + the
  usershash it applied into the comment field), or when there is nothing to apply: no record (the user was deleted). A user that
  is not on this node yet (its add is queued or running, usersinfo is written only at its end) is waited for PASSWD_WAITUSER s
- after the request, then given up. Compared for equality only, never printed."""
+ after the request, then given up. Compared for equality only, never printed.
+ QSD5.344: NOUNIX without an account: this node's etcd (etcdip) must hold the record; every change of admin's password kept the
+ cluster 'not in sync' for PASSWD_WAITUSER s, waiting for an account that is never made."""
  import pwd
  clusterhash = ''.join(str(clusterhash).split())
  if clusterhash in ('_1','-1','','None') or len(clusterhash) <= 3:
@@ -102,6 +106,8 @@ def passwdapplied(leaderip, username, clusterhash, reqstamp=''):
  try:
   gecos = ''.join(pwd.getpwnam(username).pw_gecos.split())
  except KeyError:
+  if username in NOUNIX:
+   return ''.join(str(get(etcdip,'usershash/'+username)[0]).split()) == clusterhash
   try:
    return timestamp() - float(str(reqstamp).split('_')[-1]) > PASSWD_WAITUSER
   except ValueError:
@@ -616,14 +622,16 @@ def syncrequest(leader,leaderip,myhost, myhostip,pullsync='pullavail'):
         # follower kept (and after a fail over the cluster went back to) the old password
         if newhash not in ('_1','-1','','None') and len(newhash) > 3:
          put(myhostip,'usershash/'+opers[1],newhash)
-       if userhere(opers[1]):         # not made here yet (add queued): nothing to change now, the request stays pending
+       # not made here yet (add queued): nothing to change now, the request stays pending
+       # QSD5.344: NOUNIX on a member: UnixChangePass removes his login record left from an earlier lead (on the leader the API does)
+       if userhere(opers[1]) or (opers[1] in NOUNIX and myhost != leader):
         cmdline='/TopStor/'+opers[0]+' '+opers[1]+' '+opers[2]
         result=subprocess.check_output(cmdline.split(),stderr=subprocess.STDOUT).decode('utf-8')
       except:
        print('in case of admin change, the reuslt is not that ok')
       # done only when this node holds the cluster's password record: a change that failed (the user was not made here
       # yet) or applied an outdated record was marked done and the cluster went green with it lost (test 671 step 3)
-      if not passwdapplied(leaderip, opers[1], newhash, stamp):
+      if not passwdapplied(etcdip, opers[1], newhash, stamp):
        print('password of',opers[1],'not applied here yet, the request stays pending')
        flag = 0
       #cmdline='/TopStor/'+opers[0].split(':')[1]+' '+result+' '+opers[2] +' '+ opers[3]
