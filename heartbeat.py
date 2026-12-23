@@ -6,6 +6,8 @@ from etcdput import etcdput as put
 from etcddel import etcddel as dels 
 from time import sleep
 from time import time as stamp
+from time import monotonic
+from threading import Thread
 
 leader, leaderip, myhost, myhostip, nextleader, nextleaderip = '','','','','',''
 etcd = ''
@@ -206,6 +208,94 @@ def hostlost(host, hostip):
                 dels(etcd, 'vol',host)
                 dels(etcd, 'sync/hostdown',host)
 
+# QSD5.344: a member that was silent for LOSTSECS and comes back WITHOUT a restart (VM paused, network cut) was declared lost:
+# the leader dropped its ready/ key, its pools and its disks.  Only the node's start writes ready/ again, so it stayed
+# half in the cluster for ever.  It asks for its own normal restart (rebootme, as a bond change does) instead of writing
+# ready/ itself: it may hold stale pools, disks and etcd keys, and the start is what renews them.
+DROPPEDEVERY = 15        # seconds between two looks
+DROPPEDSECS = 60         # missing for so long, in every look (+300 s for each missing member before this one by name)
+DROPPEDAGAIN = 3600      # at most one restart in this time
+DROPPEDMARK = '/root/droppedrestart'
+dropped = {'leader': '', 'since': 0}
+
+def output(cmdline):
+    try:
+        return subprocess.run(cmdline,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=5).stdout.decode('utf-8')
+    except Exception:
+        return ''
+
+def iscontainer():
+    # as TopStor/flavor.sh
+    return os.path.exists('/.dockerenv') or os.path.exists('/run/.containerenv') or os.path.isdir('/sys/class/net/eth10')
+
+def droppedmember():
+    # True when this node has just asked for its restart.  dropped['leader'] is the leader under which this process saw the
+    # node ready: a node that boots, joins or is set up was not ready yet, and after a leader change it starts again.
+    now = monotonic()
+    ldr = leader
+    # the leader this node knows and the one the cluster address names must be the same, and it must be another node
+    readies = []
+    if ldr and myhost and ldr != myhost and str(get(myhostip,'leader')[0]) == ldr:
+        readies = [ str(x[0]).split('/')[1] for x in get(leaderip,'ready/','--prefix') if str(x[0]).startswith('ready/') ]
+    if ldr not in readies or str(get(leaderip,'leader')[0]) != ldr:
+        dropped['since'] = 0
+        return False
+    if myhost in readies:
+        dropped.update(leader=ldr, since=0)
+        return False
+    if dropped['leader'] != ldr:
+        return False
+    # still a member, and not one that is being evacuated (reset: the restart would wipe the node).  configured/ can be
+    # missing for a good member; rebootmepls.sh then goes by /root/nodeconfigured, and wipes the node when that is not yes
+    actives = dict( (str(x[0]).split('/')[1], str(x[1])) for x in get(leaderip,'ActivePartners/','--prefix') if str(x[0]).startswith('ActivePartners/') )
+    configured = [ str(get(ip,'configured/'+myhost)[0]) for ip in (leaderip, myhostip) ] + [ output(['cat','/root/nodeconfigured']) ]
+    if actives.get(myhost) != myhostip or 'reset' in str(configured) or not (configured[0] == 'yes' or configured[2].startswith('yes')):
+        dropped['since'] = 0
+        return False
+    if not dropped['since']:
+        dropped['since'] = now
+        return False
+    before = [ x for x in actives if x not in readies and x < myhost ]
+    if now - dropped['since'] < DROPPEDSECS + 300*len(before):
+        return False
+    # this node holds the cluster address (it leads, or thinks so), or it is starting or going down: hands off.  Container
+    # flavour: all nodes share one kernel, a restart with a pool imported can hang every node: not automatic there
+    addresses = output(['ip','-o','-4','addr','show'])
+    state = output(['systemctl','is-system-running'])
+    why = ''
+    if (' '+myhostip+'/') not in addresses or (' '+leaderip+'/') in addresses:
+        why = 'the addresses of this node do not fit a member'
+    elif 'running' not in state and 'degraded' not in state:
+        why = 'the system is starting or going down'
+    elif iscontainer():
+        why = 'container flavour, restart it by hand'
+    else:
+        try:
+            last = os.path.getmtime(DROPPEDMARK) if os.path.exists(DROPPEDMARK) else 0
+            if abs(stamp() - last) < DROPPEDAGAIN:
+                why = 'it was restarted for this less than '+str(DROPPEDAGAIN)+' s ago'
+            else:
+                with open(DROPPEDMARK,'w') as f:
+                    f.write(ldr+'\n')
+        except Exception as e:
+            why = 'no restart mark: '+str(e)
+    dropped['since'] = now + 600         # the next try, and the next line in the file, not before 10 minutes
+    with open('/root/heartproblem','a') as f:
+        f.write('\n'+str(stamp())+' '+myhost+' is not ready any more for the leader '+ldr+': '+('no restart, '+why if why else 'restart asked')+'\n')
+    if why:
+        return False
+    put(leaderip,'rebootme/'+myhost,'pls_fromheartbeat')
+    return True
+
+def droppedlooper():
+    # its own thread: the watch over the leader below never waits for these reads
+    while True:
+        sleep(DROPPEDEVERY)
+        try:
+            droppedmember()
+        except Exception as e:
+            print('droppedmember', e)
+
 def heartbeat(*args):
     global etcd, leader ,leaderip, myhost, myhostip
     cmdline='docker exec etcdclient /TopStor/etcdgetlocal.py leader'
@@ -224,6 +314,7 @@ def heartbeat(*args):
     else:
         etcd = myhostip
     nextleader, nextleaderip = getnextlead()
+    Thread(target=droppedlooper, daemon=True).start()
     while True:
         print('looping')
         sleep(1)
