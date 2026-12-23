@@ -83,6 +83,60 @@ def partlink(disk, real=os.path.realpath, trigger=None, now=None):
     return 'its partition link leads to another disk (' + bad[1] + ', the disk is ' + bad[0] + ')'
 
 
+def hastable(dev):
+    """True when the disk carries a GPT partition table (512 or 4096 byte sectors); False also when it cannot be read"""
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+        with os.fdopen(fd, 'rb', buffering=0) as f:
+            buf = mmap.mmap(-1, 8192)
+            return f.readinto(buf) == 8192 and b'EFI PART' in (buf[512:520], buf[4096:4104])
+    except Exception:
+        return False
+
+
+def unreadtable(disk, real=os.path.realpath, parts=None, table=hastable, reread=None, now=None, seq=None):
+    """'' when the kernel knows the partitions of the disk, else why the disk must not be used.
+    QSD5.344: after a start of a node two disks of the other node had no sdX1: the kernel had not read their partition tables when the
+    LUNs came up.  ZFS keeps its label in the partition, so no label was found and a leg of a healthy pool was reported as free.
+    The table is read again (once per disk; after a failure at most once in LINKWAIT seconds)."""
+    dev = real(devpaths(disk)[1])
+    name = os.path.basename(dev)
+    if not dev.startswith('/dev/sd') or not name.isalpha():
+        return ''
+    if (parts or (lambda n: [x for x in os.listdir('/sys/class/block/' + n) if x.startswith(n)] if os.path.isdir('/sys/class/block/' + n) else ['?']))(name):
+        return ''
+    if not table(dev):
+        return ''
+    now = stamp() if now is None else now
+    if seq is None:
+        try:
+            with open('/sys/class/block/' + name + '/diskseq') as f:
+                seq = f.read().strip()
+        except OSError:
+            seq = '?'
+    mark, why = '/run/parttable-' + name, 'its partition table has not been read by the kernel'
+    try:
+        with open(mark) as f:
+            old = f.read().split()
+        if old[0] == seq and old[1] == 'ok':
+            return ''                       # read again before: a table without any partition
+        if old[0] == seq and 0 <= now - float(old[2]) < LINKWAIT:
+            return why
+    except (OSError, IndexError, ValueError):
+        pass
+    rc = (reread or (lambda d: _run(['/usr/sbin/blockdev', '--rereadpt', d], 20)[0]))(dev)
+    if rc == 0 and reread is None:
+        _run(['/usr/bin/udevadm', 'settle', '--timeout=5'], 10)
+    try:
+        with open(mark, 'w') as f:
+            f.write('%s %s %d' % (seq, 'ok' if rc == 0 else 'bad', now))
+        with open(LOG, 'a') as f:
+            f.write('%d partition table of %s (%s) was not known to the kernel: read again, rc %s\n' % (now, name, os.path.basename(str(disk)), rc))
+    except OSError:
+        pass
+    return '' if rc == 0 else why
+
+
 LABELREAD = 131072      # first half of label 0: 16 KB of padding and boot header, then the 112 KB of the label's name/value list
 NVOFF = 16384
 MAGIC = 0x0210da7ab10c7a11
@@ -145,6 +199,7 @@ def readlabel(disk, quick=False):
     quick=True (the registry loops, QSD5.337): label 0 is read from the disk by one small read, every time (nothing is cached);
     blkid and zdb are asked only when it is not valid.  zdb -l reads 5.5 MB per disk, on every run of every loop.  The check right
     before a disk is used (selectspare.py) does not set it."""
+    unreadtable(disk)
     partlink(disk)
     for dev in devpaths(disk):
         if not os.path.exists(dev):
@@ -257,7 +312,7 @@ def foreignreason(disk, ctx, lab='unread', target=None):
     DESTROYED pool, or a stale former leg of a pool imported here (same pool guid, its vdev guid no longer in the pool) - for that
     pool only when `target` is given.  Not free: a member of a pool imported here, a label of a pool the cluster knows (etcd), or a
     label of a pool that 'zpool import' lists."""
-    why = partlink(disk)
+    why = unreadtable(disk) or partlink(disk)
     if why:
         return why
     if lab == 'unread':
