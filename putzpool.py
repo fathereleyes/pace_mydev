@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import subprocess, time, json,sys
+import re
 import os
 from os import listdir
 from logqueue import queuethis, initqueue
@@ -35,6 +36,10 @@ def capacitywarn(pool, limit=90, every=7200):
 
 def putzpool():
  global leader, leaderip, myhost, myip
+ # QSD5.344: no report under a name that is no host name (the text of a docker error, seen with a full disk): nothing would renew it
+ if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', str(myhost)):
+  print('putzpool: no report, not a host name:', str(myhost)[:80])
+  return
  sitechange=0
  replacingroup = ''
  replaceflag = 0

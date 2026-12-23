@@ -7,6 +7,7 @@ from etcddel import etcddel as dels
 from time import time as stamp
 from ast import literal_eval as mtuple
 from deletedpool import tombstoned
+from allphysicalinfo import hostkey
 #from zpooltoimport import zpooltoimport as importables
 
   
@@ -67,7 +68,8 @@ def selectimport(*args):
         #if nhost != '_1':
         #	put('sync/poolnxt/Del_poolnxt_'+nhost+'/request','poolnxt_'+str(stamp))
         #	put('sync/poolnxt/Del_poolnxt_'+nhost+'/request/'+leader,'poolnxt_'+str(stamp))
-        hosts=get(leaderip, 'hosts','/current')
+        # QSD5.344: only reports under a host name (allphysicalinfo.hostkey): a pool must not get a next host that does not exist
+        hosts=[h for h in get(leaderip, 'hosts','/current') if hostkey.fullmatch(str(h[0]))]
         #print("DEBUG selectimport: hosts: ", hosts)
         #print("DEBUG selectimport: hosts type: ", type(hosts))
 

@@ -3,11 +3,15 @@ from logqueue import queuethis
 from etcdgetpy import etcdget as get
 from ast import literal_eval as mtuple
 from raidrank import getraidrank, balancerank
-import subprocess, copy
+import subprocess, copy, re
 from levelthis import levelthis
 import sys
 
 hostip = ''
+# QSD5.344: a pool report counts only under hosts/<host name>/current.  With a full disk 'docker exec ... clusternode' printed its
+# error text, putzpool took it for the host name, and the report under that name was never renewed: its old legs counted as in use
+# for ever, so the returned disks of a node were not free and the pools stayed degraded.  Decided by the name alone, no etcd read.
+hostkey = re.compile(r'hosts/[A-Za-z0-9][A-Za-z0-9._-]*/current')
 def getsnapperiods(voldict):
  global hostip
  periodsdict = dict()
@@ -98,6 +102,8 @@ def getall(leadip, alldsks='0'):
  
  for alldsk in alldsks:
   if alldsk == '_1':
+   continue
+  if not hostkey.fullmatch(str(alldsk[0])):
    continue
   host = alldsk[0].split('/')[1]
   pools = mtuple(alldsk[1])
